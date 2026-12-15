@@ -53170,7 +53170,7 @@ const THREE = window.__THREE_NS__;
 if(!THREE){ throw new Error('Inlined Three.js failed to initialise'); }
 
 /* ============================================================
-   ABYSSAL KINGDOM v6 — single-file playable deep-sea world (v6: endless procedural ocean, flip-fixed fish, whales/rays/new species).
+   ABYSSAL KINGDOM v6.1 — single-file playable deep-sea world (v6.1: terrain collision — seamounts are solid, in game and in the trailer).
    All meshes/textures procedural. Three.js r160 is inlined below: no internet needed.
    World: surface y=0 (Zone 0 dock), sea floor y=-120. Depth in metres = -y.
    ============================================================ */
@@ -54869,6 +54869,53 @@ function v6UpdateChunks(){
   }
 }
 
+/* ---------- v6.1: terrain collision ---------- */
+// Analytic height of a home-style frustum seamount: CylinderGeometry(topR,
+// botR, h, 26, 1) with its flat top at topY, plus the +0.1 sand disc on top
+// (radius topR-0.4). The mesh is a 26-sided polygon inscribed in these
+// radii, so the circular profile slightly OVERestimates the true surface:
+// collision-safe (the sub may float a few tenths at face midpoints, it can
+// never sink in).
+function v61HomeMountY(x,z, cx,cz, topR,botR,h,topY){
+  const d=Math.hypot(x-cx, z-cz);
+  if(d>=botR) return -Infinity;
+  if(d<=topR) return topY + (d<=topR-0.4 ? 0.1 : 0);
+  return topY - h*(d-topR)/(botR-topR);
+}
+// Recompute a chunk's seamount from its seed, exactly as v6GenChunk does:
+// same skip rule, same rng call order (1-in-6 check, mx, mz, mR, topY).
+function v6ChunkMount(cx,cz){
+  const ccx=cx*V6_CHUNK+V6_CHUNK/2, ccz=cz*V6_CHUNK+V6_CHUNK/2;
+  if(Math.hypot(ccx,ccz)<55 || Math.hypot(ccx-62,ccz-34)<34 || Math.hypot(ccx+64,ccz+52)<34) return null;
+  const rng=mulberry32(v6Seed(cx,cz));
+  const R=(a,b)=>a+rng()*(b-a);
+  if(rng()>=1/6) return null;
+  const mx=ccx+R(-9,9), mz=ccz+R(-9,9), mR=R(18,30);
+  const mBase=floorHeight(mx,mz)-2, topY=-R(60,95), mH=topY-mBase;
+  if(mH<10) return null;
+  return { x:mx, z:mz, R:mR, base:mBase, H:mH, topR:mR*0.28 };
+}
+// Highest solid surface under (x,z): analytic sea floor, the two home
+// seamounts, and any seeded chunk seamount whose footprint reaches (x,z)
+// (a mount can spill up to ~15 units into a neighbouring chunk, so the
+// 3x3 chunk neighbourhood is checked). Chunk-mount profile matches the
+// mesh: CylinderGeometry(topR, R, H, 14, 1) standing on base.
+function groundY(x,z){
+  let g=floorHeight(x,z);
+  g=Math.max(g, v61HomeMountY(x,z, 62,34, 26,46,98,-22));
+  g=Math.max(g, v61HomeMountY(x,z, -64,-52, 18,34,62,-58));
+  const pcx=Math.floor(x/V6_CHUNK), pcz=Math.floor(z/V6_CHUNK);
+  for(let dx=-1;dx<=1;dx++) for(let dz=-1;dz<=1;dz++){
+    const m=v6ChunkMount(pcx+dx, pcz+dz);
+    if(!m) continue;
+    const d=Math.hypot(x-m.x, z-m.z);
+    if(d>=m.R) continue;
+    const y = d<=m.topR ? m.base+m.H : m.base + m.H*(1-(d-m.topR)/(m.R-m.topR));
+    if(y>g) g=y;
+  }
+  return g;
+}
+
 const _vmT=new THREE.Matrix4(), _vmA=new THREE.Matrix4(), _vmB=new THREE.Matrix4(), _vmrY=new THREE.Matrix4();
 function v6UpdateChunkSchool(cs, dt){
   if(player.position.distanceTo(cs.center)>130) return; // frozen off-screen in fog
@@ -55093,7 +55140,7 @@ function animate(){
   // world bounds: cylinder wall, ceiling, floor (never fall through)
   // v6: endless ocean — the radial WORLD_R clamp is gone; the floor clamp
   // below uses floorHeight(), which is analytic and valid everywhere.
-  player.position.y = clamp(player.position.y, floorHeight(player.position.x,player.position.z)+1.6, -0.3);
+  player.position.y = clamp(player.position.y, groundY(player.position.x,player.position.z)+1.6, -0.3); // v6.1: terrain collision (seamounts solid)
   if(player.position.z>53.5 && player.position.y>-7){ player.position.z=53.5; playerState.vel.z=Math.min(playerState.vel.z,0); } // Zone 0 shore guard
   player.rotation.set(0,0,0);
   player.rotateY(playerState.yaw); player.rotateX(playerState.pitch*0.6);
@@ -55105,7 +55152,7 @@ function animate(){
   const camTarget=player.position.clone().add(camOff);
   camPos.lerp(camTarget, 1-Math.pow(0.002, dt));
   // keep camera off the floor / inside walls
-  camPos.y=Math.max(camPos.y, floorHeight(camPos.x,camPos.z)+1.1);
+  camPos.y=Math.max(camPos.y, groundY(camPos.x,camPos.z)+1.1); // v6.1: keep the camera out of seamounts too
   // v6: camera radial clamp removed with the player clamp (endless ocean).
   camera.position.copy(camPos);
   camera.lookAt(player.position.x + fwd.x*6, player.position.y + fwd.y*6, player.position.z + fwd.z*6);
@@ -55372,6 +55419,7 @@ window.__abyss={
   dismissStart, startEl:document.getElementById('startScreen'),
   getStarted:()=>!!window.__abyssStarted,
   v6: v6Hooks,
+  v61:{ groundY },
 };
 </script>
 <script>
