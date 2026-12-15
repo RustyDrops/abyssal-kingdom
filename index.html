@@ -29,6 +29,11 @@
     font-family:inherit; font-weight:800; letter-spacing:.14em; color:#04263f; background:linear-gradient(180deg,#aee9ff,#57c8f5);
     border:none; border-radius:999px; box-shadow:0 0 22px rgba(90,200,255,.55); -webkit-tap-highlight-color:transparent; }
   #btnStart:active { transform:scale(.96); }
+  #btnVR { position:fixed; top:14px; left:50%; transform:translateX(-50%); z-index:40; display:none;
+    pointer-events:auto; cursor:pointer; padding:12px 30px; font-size:15px; font-family:inherit; font-weight:800;
+    letter-spacing:.14em; color:#04263f; background:linear-gradient(180deg,#aee9ff,#57c8f5); border:none;
+    border-radius:999px; box-shadow:0 0 22px rgba(90,200,255,.55); }
+  #btnVR:active { transform:translateX(-50%) scale(.96); }
   #depthBox { top:14px; left:14px; background:rgba(3,25,45,.55); border:1px solid rgba(120,220,255,.35);
     border-radius:14px; padding:10px 14px; backdrop-filter:blur(4px); min-width:128px; }
   #depthBox .depth { font-size:clamp(20px,5vw,28px); font-weight:700; color:#fff; line-height:1; }
@@ -79,6 +84,7 @@
     <p class="sub">A PLAYABLE DEEP-SEA WORLD</p>
     <p class="desc">Pilot your submersible from the sunlit shallows to the abyssal deep. Find the 18 lost pearls. The jellies are friendly.</p>
     <button id="btnStart">DIVE IN ▾</button>
+    <button id="btnVR" style="display:none">ENTER VR</button>
     <p class="controls">WASD / arrows swim &nbsp;•&nbsp; R rise / F sink<br>drag to look &nbsp;•&nbsp; SPACE sonar &nbsp;•&nbsp; touch joystick on mobile</p>
   </div>
 </div>
@@ -53180,12 +53186,185 @@ const canvas = document.getElementById('scene');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias:true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true; // WebXR: required for immersive-vr sessions (flat rendering unchanged)
+try { renderer.xr.setReferenceSpaceType('local-floor'); } catch(e) { /* fall back to runtime default */ }
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0b5a7d);
 scene.fog = new THREE.FogExp2(0x0b5a7d, 0.011);
 
 const camera = new THREE.PerspectiveCamera(62, window.innerWidth/window.innerHeight, 0.1, 600);
+/* ============================================================
+   WebXR VR (index-vr) — camera rig, ENTER VR button, thumbstick/
+   trigger input, in-headset HUD. Flat mode is unchanged: the rig
+   sits at the origin with identity rotation and the existing
+   chase-camera code drives `camera` exactly as before.
+   Inside VR the rig follows the sub (player position + yaw heading,
+   yaw-only so there is never camera roll) and the headset pose,
+   applied by WebXRManager to `camera` during render, provides look.
+   ============================================================ */
+const cameraRig = new THREE.Group(); // VR rig: camera is a child of this group
+cameraRig.name = 'cameraRig';
+scene.add(cameraRig);
+cameraRig.add(camera);
+
+let vrSupported = false;   // navigator.xr && immersive-vr supported (async check below)
+let vrButtonShown = false; // ENTER VR button actually displayed
+let vrInSession = false;   // an immersive-vr session is presenting
+const vrAxes = {
+  active: false, fb: 0, strafe: 0, rise: 0, trigger: false,
+  headFwd: new THREE.Vector3(0,0,-1), headRight: new THREE.Vector3(1,0,0),
+};
+let vrTriggerWasDown = false;
+const _vrHeadDir = new THREE.Vector3();
+
+function vrDeadzone(v){ return Math.abs(v) < 0.15 ? 0 : v; }
+
+/* Poll XR gamepads. Left thumbstick = swim forward/back + strafe relative to
+   headset facing; right thumbstick Y = rise/sink; either trigger = sonar.
+   Movement feeds the same `wish` vector / playerState.vel lerp / groundY
+   clamp as keys.KeyW/KeyA/... and the touch joystick (see animate());
+   rise/sink drives the same keys.KeyR/keys.KeyF state the keyboard uses;
+   the trigger calls fireSonar(), the exact function Space calls. */
+function pollVRGamepads(){
+  vrAxes.active = false; vrAxes.fb = 0; vrAxes.strafe = 0; vrAxes.rise = 0; vrAxes.trigger = false;
+  if(!renderer.xr.isPresenting) return; // flat mode: keyboard/touch input only, exactly as v6.1
+  const session = renderer.xr.getSession ? renderer.xr.getSession() : null;
+  if(!session || !session.inputSources) return;
+  // Headset facing, flattened to the horizontal plane (no pitch-dive, no roll).
+  camera.getWorldDirection(_vrHeadDir);
+  _vrHeadDir.y = 0;
+  if(_vrHeadDir.lengthSq() > 1e-6){
+    _vrHeadDir.normalize();
+    vrAxes.headFwd.copy(_vrHeadDir);
+    vrAxes.headRight.crossVectors(vrAxes.headFwd, new THREE.Vector3(0,1,0)).normalize();
+    // cross(fwd, up) is the headset's right, the same construction as `right` in animate().
+    if(vrAxes.headRight.lengthSq() < 1e-6) vrAxes.headRight.set(1,0,0);
+  }
+  for(const src of session.inputSources){
+    const gp = src.gamepad; if(!gp) continue;
+    const ax = gp.axes || [], bt = gp.buttons || [];
+    const triggerDown = !!(bt[0] && (bt[0].pressed || bt[0].value > 0.5));
+    if(triggerDown) vrAxes.trigger = true;
+    if(src.handedness === 'left'){
+      // left thumbstick: axes[1] up = forward, axes[0] right = strafe right
+      vrAxes.fb = vrDeadzone(-(ax[1] || 0));
+      vrAxes.strafe = vrDeadzone(ax[0] || 0);
+      if(vrAxes.fb || vrAxes.strafe) vrAxes.active = true;
+    } else if(src.handedness === 'right'){
+      // right thumbstick Y: up (negative) = rise, down (positive) = sink -> same keys state as keyboard R/F
+      vrAxes.rise = vrDeadzone(-(ax[1] || 0));
+      keys.KeyR = vrAxes.rise > 0;
+      keys.KeyF = vrAxes.rise < 0;
+    } else {
+      // No handedness reported: treat any thumbstick as move, Y as rise.
+      const fb = vrDeadzone(-(ax[1] || 0)), st = vrDeadzone(ax[0] || 0);
+      if(fb || st){ vrAxes.fb = fb; vrAxes.strafe = st; vrAxes.active = true; }
+    }
+  }
+  if(vrAxes.trigger && !vrTriggerWasDown) fireSonar(); // either trigger = sonar ping (same path as Space)
+  vrTriggerWasDown = vrAxes.trigger;
+}
+
+/* In-VR HUD: canvas-texture cockpit panel low in the headset view +
+   a subtle centre reticle dot. Visible only while presenting, so the
+   flat-mode frame is pixel-identical to v6.1. Updated only when the
+   displayed depth / zone / pearl count changes. */
+const vrHudCanvas = document.createElement('canvas'); vrHudCanvas.width = 512; vrHudCanvas.height = 256;
+const vrHudCtx = vrHudCanvas.getContext('2d');
+const vrHudTex = new THREE.CanvasTexture(vrHudCanvas);
+const vrHudPanel = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.72, 0.36),
+  new THREE.MeshBasicMaterial({ map: vrHudTex, transparent: true, depthTest: false, fog: false })
+);
+vrHudPanel.name = 'vrHudPanel';
+vrHudPanel.position.set(0, -0.34, -1.05);
+vrHudPanel.renderOrder = 999;
+vrHudPanel.visible = false;
+camera.add(vrHudPanel);
+const vrReticle = new THREE.Mesh(
+  new THREE.CircleGeometry(0.012, 16),
+  new THREE.MeshBasicMaterial({ color: 0xcfeeff, transparent: true, opacity: 0.65, depthTest: false, fog: false })
+);
+vrReticle.name = 'vrReticle';
+vrReticle.position.set(0, 0, -1.2);
+vrReticle.renderOrder = 999;
+vrReticle.visible = false;
+camera.add(vrReticle);
+
+let vrHudLastKey = '';
+function vrHudUpdate(depthM, zoneLabel, pearlCount){
+  const key = Math.round(depthM) + '|' + zoneLabel + '|' + pearlCount;
+  if(key === vrHudLastKey) return;
+  vrHudLastKey = key;
+  const g = vrHudCtx, W = 512, H = 256;
+  g.clearRect(0, 0, W, H);
+  g.fillStyle = 'rgba(3,25,45,0.55)';
+  g.strokeStyle = 'rgba(120,220,255,0.6)'; g.lineWidth = 4;
+  g.beginPath(); g.roundRect(8, 8, W-16, H-16, 36); g.fill(); g.stroke();
+  g.textAlign = 'center';
+  g.fillStyle = '#ffffff';
+  g.font = '700 84px system-ui, sans-serif';
+  g.fillText(Math.max(0, Math.round(depthM)) + ' m', W/2, 108);
+  g.fillStyle = '#a9d8ef';
+  g.font = '600 40px system-ui, sans-serif';
+  g.fillText(zoneLabel, W/2, 164);
+  g.fillStyle = '#ffd9f2';
+  g.font = '700 44px system-ui, sans-serif';
+  g.fillText('\u25ce ' + pearlCount + ' / 18 pearls', W/2, 222);
+  vrHudTex.needsUpdate = true;
+}
+
+/* ENTER VR button: shown ONLY when navigator.xr exists and immersive-vr is
+   supported. Nothing throws when navigator.xr is undefined (headless). */
+const btnVR = document.getElementById('btnVR');
+if(btnVR){
+  btnVR.addEventListener('click', () => {
+    if(!navigator.xr || !navigator.xr.requestSession) return;
+    navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor'] })
+      .then(session => renderer.xr.setSession(session))
+      .catch(err => { console.warn('Abyssal Kingdom: could not start VR session', err); });
+  });
+}
+if(typeof navigator !== 'undefined' && navigator.xr && navigator.xr.isSessionSupported){
+  navigator.xr.isSessionSupported('immersive-vr').then(ok => {
+    vrSupported = !!ok;
+    if(ok && btnVR){ btnVR.style.display = 'block'; vrButtonShown = true; }
+  }).catch(() => { vrSupported = false; });
+}
+
+/* Session lifecycle: entering VR dismisses the DOM start overlay (flat
+   DIVE IN flow unchanged), caps pixelRatio at 1.5 in XR, shows the HUD
+   panel; leaving restores flat rendering and resets the rig/chase cam. */
+renderer.xr.addEventListener('sessionstart', () => {
+  vrInSession = true;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5)); // XR pixelRatio cap (guardrail)
+  vrHudPanel.visible = true; vrReticle.visible = true;
+  vrHudLastKey = '';
+  dismissStart(); // auto-dismiss start state when a VR session starts
+});
+renderer.xr.addEventListener('sessionend', () => {
+  vrInSession = false;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  vrHudPanel.visible = false; vrReticle.visible = false;
+  cameraRig.position.set(0, 0, 0); cameraRig.rotation.set(0, 0, 0); // yaw-only rig: reset, never any roll
+  camera.position.set(0, 0, 0); camera.rotation.set(0, 0, 0);
+  keys.KeyR = false; keys.KeyF = false; // clear any VR-driven rise/sink state
+  vrTriggerWasDown = false;
+});
+
+/* QA-visible VR state. Getters keep values live. */
+const vrInfo = {
+  get supported(){ return vrSupported; },
+  get buttonShown(){ return vrButtonShown; },
+  get inSession(){ return vrInSession; },
+  rig: cameraRig,
+  hudPanel: vrHudPanel,
+  axes: vrAxes,
+  pollVRGamepads,
+  hudUpdate: vrHudUpdate,
+};
+
 
 const hemi = new THREE.HemisphereLight(0xbfeaff, 0x0a2438, 0.9); scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xdff4ff, 1.1); sun.position.set(30, 60, 20); scene.add(sun);
@@ -55110,7 +55289,7 @@ const UP=new THREE.Vector3(0,1,0);
 let elapsed=0, fpsFrames=0, fpsTime=0, fps=0;
 
 function animate(){
-  requestAnimationFrame(animate);
+  pollVRGamepads(); // VR thumbsticks/trigger -> keys/wish/sonar state consumed below
   const dt=Math.min(clock.getDelta(), 0.05);
   elapsed+=dt;
   fpsFrames++; fpsTime+=dt;
@@ -55134,6 +55313,12 @@ function animate(){
   if(hold.up) wish.y += 0.9;
   if(hold.down) wish.y -= 0.9;
   if(joy.active){ wish.addScaledVector(right, joy.x); wish.addScaledVector(fwd, -joy.y); }
+  if(renderer.xr.isPresenting && vrAxes.active){
+    // Left thumbstick, relative to headset facing (headFwd/headRight set in pollVRGamepads).
+    // Same wish -> vel lerp -> groundY clamp path as WASD and the touch joystick.
+    wish.addScaledVector(vrAxes.headFwd, vrAxes.fb);
+    wish.addScaledVector(vrAxes.headRight, vrAxes.strafe);
+  }
   if(wish.lengthSq()>0) wish.normalize().multiplyScalar(spd);
   playerState.vel.lerp(wish, 1-Math.pow(0.0015, dt)); // smooth accel
   player.position.addScaledVector(playerState.vel, dt);
@@ -55147,6 +55332,12 @@ function animate(){
   player.userData.prop.rotation.z -= playerState.vel.length()*dt*2.2;
 
   /* --- camera follow --- */
+  if(renderer.xr.isPresenting){
+    // VR: the player IS at the sub. Rig follows sub position + heading (yaw only — no roll, ever);
+    // the headset pose (applied by WebXRManager during render) provides look direction.
+    cameraRig.position.copy(player.position);
+    cameraRig.rotation.set(0, playerState.yaw, 0);
+  } else {
   const camOff=new THREE.Vector3(Math.sin(playerState.yaw)*9*Math.cos(playerState.pitch),
     3.2 - Math.sin(playerState.pitch)*-6, Math.cos(playerState.yaw)*9*Math.cos(playerState.pitch));
   const camTarget=player.position.clone().add(camOff);
@@ -55156,8 +55347,9 @@ function animate(){
   // v6: camera radial clamp removed with the player clamp (endless ocean).
   camera.position.copy(camPos);
   camera.lookAt(player.position.x + fwd.x*6, player.position.y + fwd.y*6, player.position.z + fwd.z*6);
+  }
   // QA close-up lock: track one fish so detail shots are deterministic.
-  if(window.__camLock){
+  if(window.__camLock && !renderer.xr.isPresenting){
     const L=window.__camLock, sf=schools[L.school].fish[L.idx];
     const hd=sf.v.clone().normalize();
     camera.position.copy(sf.p).addScaledVector(hd, -L.dist);
@@ -55187,6 +55379,7 @@ function animate(){
 
   /* --- HUD --- */
   depthNum.textContent=Math.max(0,Math.round(depth));
+  if(renderer.xr.isPresenting) vrHudUpdate(depth, depth<=2.2 ? 'Surface Dock' : zA.name, pearlsGot); // in-VR HUD: depth+zone+pearls, redrawn on change
   depthBar.style.width=(depth/MAX_DEPTH*100)+'%';
   const atDock = depth<=2.2;
   const dzi = atDock ? -1 : zi;
@@ -55389,7 +55582,7 @@ function animate(){
 
   renderer.render(scene, camera);
 }
-animate();
+renderer.setAnimationLoop(animate); // WebXR requires setAnimationLoop; flat mode renders through the same loop
 
 window.addEventListener('resize', ()=>{
   camera.aspect=window.innerWidth/window.innerHeight;
@@ -55420,6 +55613,8 @@ window.__abyss={
   getStarted:()=>!!window.__abyssStarted,
   v6: v6Hooks,
   v61:{ groundY },
+  vr: vrInfo,
+  cameraRig,
 };
 </script>
 <script>
