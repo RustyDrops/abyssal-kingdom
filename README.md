@@ -9,4 +9,4 @@ A cozy low-poly underwater exploration game in a single HTML file. Swim from the
 - Mouse / touch to steer, sonar button (or key) to scatter schools
 - Collect pearls, discover both reefs
 
-Built with Three.js. Game and trailer audio created with Muse Ember 1.1 (all music and SFX generated in code, no samples).
+Built with Three.js. v6: endless procedurally generated ocean beyond the home reefs, new species, whales. Game and trailer audio created with Muse Ember 1.1 (all music and SFX generated in code, no samples).
