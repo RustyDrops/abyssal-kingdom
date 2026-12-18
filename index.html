@@ -53187,6 +53187,8 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias:true });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.xr.enabled = true; // WebXR: required for immersive-vr sessions (flat rendering unchanged)
+renderer.toneMapping = THREE.ACESFilmicToneMapping; // v8 renderer grade (settings only, no post passes)
+renderer.toneMappingExposure = 1.2;
 try { renderer.xr.setReferenceSpaceType('local-floor'); } catch(e) { /* fall back to runtime default */ }
 
 const scene = new THREE.Scene();
@@ -53404,6 +53406,407 @@ const ZONES = [
 function zoneAt(depth){ return depth<35?0 : depth<75?1 : 2; }
 const DUSK_BG=new THREE.Color(0x0d3d5e); // Zone 0 surface-dusk sky/water grade
 
+/* ---------- v7 visual lift: shared shader helpers (materials/shaders only) ---------- */
+const V7U = {
+  uTime: { value: 0 },
+  uCaustic: { value: 1 }, // per-frame from camera depth; 0 by the Twilight Reef
+};
+function v7BumpTexture(){
+  const c=document.createElement('canvas'); c.width=c.height=256;
+  const g=c.getContext('2d');
+  g.fillStyle='#808080'; g.fillRect(0,0,256,256);
+  for(let i=0;i<1400;i++){
+    const v=96+((Math.random()*64)|0);
+    g.fillStyle='rgb('+v+','+v+','+v+')'; g.globalAlpha=0.16+Math.random()*0.25;
+    g.beginPath(); g.ellipse(Math.random()*256, Math.random()*256, 2+Math.random()*9, 2+Math.random()*6, Math.random()*Math.PI, 0, Math.PI*2); g.fill();
+  }
+  g.globalAlpha=1;
+  const t=new THREE.CanvasTexture(c); t.wrapS=t.wrapT=THREE.RepeatWrapping; t.repeat.set(3,3);
+  return t;
+}
+const v7BumpTex = v7BumpTexture();
+
+/* ---------- v8 materials pass: shared procedural surfaces (canvas/shader only, no new draws) ---------- */
+function v8Rng(seed){ return function(){ seed|=0; seed=seed+0x6D2B79F5|0;
+  let t=Math.imul(seed^seed>>>15,1|seed); t=t+Math.imul(t^t>>>7,61|t)^t; return ((t^t>>>14)>>>0)/4294967296; }; }
+function v8CanvasTex(draw, size, srgb, rx, ry){
+  const c=document.createElement('canvas'); c.width=c.height=size;
+  draw(c.getContext('2d'), size);
+  const t=new THREE.CanvasTexture(c);
+  t.wrapS=t.wrapT=THREE.RepeatWrapping; t.repeat.set(rx||1, ry||1); t.anisotropy=4;
+  if(srgb) t.colorSpace=THREE.SRGBColorSpace;
+  return t;
+}
+/* Sub hull texture set: one layout (seeded locally so map/rough/bump align),
+   tileable in S (drawn wrapped) so no seam lands on the hull. Math.random-free layout. */
+function v8HullDraw(mode){
+  return (g,S)=>{
+    const rnd=v8Rng(808);
+    const base = mode==='map' ? '#f5efe3' : mode==='rough' ? 'rgb(168,168,168)' : '#808080';
+    g.fillStyle=base; g.fillRect(0,0,S,S);
+    // tonal patches (panel-to-panel value shifts)
+    for(let i=0;i<26;i++){
+      const x=rnd()*S, y=rnd()*S, w=40+rnd()*150, h=30+rnd()*110;
+      if(mode==='map') g.fillStyle = rnd()>0.5 ? 'rgba(214,196,166,0.20)' : 'rgba(255,252,244,0.22)';
+      else if(mode==='rough'){ const v=150+((rnd()*40)|0); g.fillStyle='rgba('+v+','+v+','+v+',0.35)'; }
+      else { const v=112+((rnd()*32)|0); g.fillStyle='rgba('+v+','+v+','+v+',0.35)'; }
+      g.fillRect(x,y,w,h); g.fillRect(x-S,y,w,h); g.fillRect(x,y-S,w,h);
+    }
+    // brushed metal: long horizontal streaks
+    for(let i=0;i<900;i++){
+      const y=rnd()*S, x=rnd()*S, len=40+rnd()*260, dark=rnd()>0.5;
+      if(mode==='map') g.fillStyle = dark ? 'rgba(96,78,52,0.10)' : 'rgba(255,255,255,0.13)';
+      else if(mode==='rough'){ const v=dark?128+((rnd()*30)|0):185+((rnd()*30)|0); g.fillStyle='rgba('+v+','+v+','+v+',0.30)'; }
+      else { const v=dark?96+((rnd()*24)|0):150+((rnd()*24)|0); g.fillStyle='rgba('+v+','+v+','+v+',0.28)'; }
+      g.fillRect(x,y,len,1+rnd()*1.6); g.fillRect(x-S,y,len,2);
+    }
+    // panel lines: verticals every quarter (edges coincide when tiled), horizontals at thirds
+    const lineCol = mode==='map' ? 'rgba(66,50,30,0.72)' : mode==='rough' ? 'rgb(214,214,214)' : 'rgb(52,52,52)';
+    g.fillStyle=lineCol;
+    for(const x of [0,S/4,S/2,3*S/4]){ g.fillRect(x-1.5,0,3,S); }
+    for(const y of [S/3,2*S/3]){ g.fillRect(0,y-1.5,S,3); }
+    // hatch outline + handle (front-upper panel)
+    g.strokeStyle=lineCol; g.lineWidth=5;
+    g.strokeRect(S*0.56,S*0.16,S*0.30,S*0.24); g.strokeRect(S*0.56,S*0.16,S*0.30,S*0.24);
+    g.beginPath(); g.arc(S*0.71,S*0.28,9,0,Math.PI*2); g.stroke();
+    // rivets along panel lines (wrapped copies so the seam carries the same row)
+    const rivet=(x,y)=>{
+      for(const ox of [-S,0,S]) for(const oy of [-S,0,S]){
+        if(mode==='bump'){ g.fillStyle='#c9c9c9'; g.beginPath(); g.arc(x+ox,y+oy,3.2,0,Math.PI*2); g.fill();
+          g.fillStyle='#4a4a4a'; g.beginPath(); g.arc(x+ox,y+oy+2.6,2.6,0,Math.PI*2); g.fill(); }
+        else if(mode==='rough'){ g.fillStyle='rgb(205,205,205)'; g.beginPath(); g.arc(x+ox,y+oy,3.2,0,Math.PI*2); g.fill(); }
+        else { g.fillStyle='rgba(58,44,24,0.9)'; g.beginPath(); g.arc(x+ox,y+oy,3.2,0,Math.PI*2); g.fill();
+          g.fillStyle='rgba(255,250,238,0.85)'; g.beginPath(); g.arc(x+ox-1,y+oy-1,1.3,0,Math.PI*2); g.fill(); }
+      } };
+    for(let y=14;y<S;y+=26){ rivet(7,y); rivet(S/4+7,y); rivet(S/2+7,y); rivet(3*S/4+7,y); }
+    for(let x=14;x<S;x+=26){ rivet(x,S/3+7); rivet(x,2*S/3+7); }
+    // speckle + edge wear: denser just below panel lines
+    for(let i=0;i<700;i++){
+      const nearLine = rnd()>0.55;
+      const x=rnd()*S, y= nearLine ? ((rnd()>0.5?S/3:2*S/3)+4+rnd()*16) : rnd()*S;
+      const r=0.7+rnd()*2.4;
+      if(mode==='map') g.fillStyle='rgba(122,86,44,'+(0.10+rnd()*0.22)+')';
+      else if(mode==='rough'){ const v=110+((rnd()*40)|0); g.fillStyle='rgba('+v+','+v+','+v+',0.5)'; }
+      else { const v=70+((rnd()*50)|0); g.fillStyle='rgba('+v+','+v+','+v+',0.5)'; }
+      g.beginPath(); g.arc(x,y,r,0,Math.PI*2); g.fill();
+    }
+  };
+}
+const v8HullMapTex   = v8CanvasTex(v8HullDraw('map'), 512, true, 2, 1);
+const v8HullRoughTex = v8CanvasTex(v8HullDraw('rough'), 512, false, 2, 1);
+const v8HullBumpTex  = v8CanvasTex(v8HullDraw('bump'), 512, false, 2, 1);
+
+/* Whale / whale-shark skin: low-frequency mottling blotches + clustered barnacle
+   speckle near patches (multiplies the material colour, so it serves every whale mat). */
+const v8WhaleTex = v8CanvasTex((g,S)=>{
+  const rnd=v8Rng(4242);
+  g.fillStyle='#f2f5f6'; g.fillRect(0,0,S,S);
+  const blob=(x,y,r,rgb,a)=>{
+    for(const ox of [-S,0,S]) for(const oy of [-S,0,S]){
+      const gr=g.createRadialGradient(x+ox,y+oy,0,x+ox,y+oy,r);
+      gr.addColorStop(0,'rgba('+rgb+','+a+')'); gr.addColorStop(1,'rgba('+rgb+',0)');
+      g.fillStyle=gr; g.beginPath(); g.arc(x+ox,y+oy,r,0,Math.PI*2); g.fill();
+    } };
+  for(let i=0;i<110;i++) blob(rnd()*S, rnd()*S, 26+rnd()*95, '88,112,132', 0.10+rnd()*0.13);
+  for(let i=0;i<70;i++) blob(rnd()*S, rnd()*S, 18+rnd()*60, '255,255,255', 0.14+rnd()*0.14);
+  for(let i=0;i<3000;i++){ g.fillStyle='rgba(90,108,124,'+(0.04+rnd()*0.05)+')';
+    g.beginPath(); g.arc(rnd()*S,rnd()*S,0.6+rnd()*1.6,0,Math.PI*2); g.fill(); }
+  // barnacle clusters: pale rimmed dots grouped in patches
+  for(let c=0;c<16;c++){
+    const cx=rnd()*S, cy=rnd()*S;
+    for(let i=0;i<42;i++){
+      const x=cx+(rnd()-0.5)*90, y=cy+(rnd()-0.5)*90, r=1+rnd()*2.8;
+      for(const ox of [-S,0,S]){
+        g.fillStyle='rgba(210,202,178,0.55)'; g.beginPath(); g.arc(x+ox,y,r,0,Math.PI*2); g.fill();
+        g.fillStyle='rgba(84,92,96,0.5)'; g.beginPath(); g.arc(x+ox,y+r*0.3,r*0.45,0,Math.PI*2); g.fill();
+      }
+    }
+  }
+}, 512, true, 2, 1);
+
+/* Brain-coral grooves: jittered-grid voronoi edges (torus-wrapped, so it tiles). */
+function v8VoronoiCanvas(seed, cell){
+  const S=256, c=document.createElement('canvas'); c.width=c.height=S;
+  const g=c.getContext('2d'), img=g.createImageData(S,S), rnd=v8Rng(seed);
+  const n=Math.round(S/cell), pts=[];
+  for(let iy=0;iy<n;iy++) for(let ix=0;ix<n;ix++)
+    pts.push([ (ix+0.15+rnd()*0.7)*cell, (iy+0.15+rnd()*0.7)*cell ]);
+  for(let y=0;y<S;y++) for(let x=0;x<S;x++){
+    let f1=1e9, f2=1e9;
+    for(let p=0;p<pts.length;p++){
+      let dx=Math.abs(x-pts[p][0]); if(dx>S/2) dx=S-dx;
+      let dy=Math.abs(y-pts[p][1]); if(dy>S/2) dy=S-dy;
+      const d=dx*dx+dy*dy;
+      if(d<f1){ f2=f1; f1=d; } else if(d<f2){ f2=d; }
+    }
+    const edge=Math.sqrt(f2)-Math.sqrt(f1);
+    const groove=Math.max(0, 1-edge/2.2);
+    const v=Math.round(238 - groove*groove*105 - (1-groove)*10);
+    const k=(y*S+x)*4;
+    img.data[k]=v; img.data[k+1]=v-3; img.data[k+2]=v-10; img.data[k+3]=255;
+  }
+  g.putImageData(img,0,0);
+  return c;
+}
+const v8BrainCanvas = v8VoronoiCanvas(777, 34);
+const v8BrainMapTex = new THREE.CanvasTexture(v8BrainCanvas);
+v8BrainMapTex.wrapS=v8BrainMapTex.wrapT=THREE.RepeatWrapping; v8BrainMapTex.repeat.set(2,2);
+v8BrainMapTex.colorSpace=THREE.SRGBColorSpace; v8BrainMapTex.anisotropy=4;
+const v8BrainBumpTex = new THREE.CanvasTexture(v8BrainCanvas);
+v8BrainBumpTex.wrapS=v8BrainBumpTex.wrapT=THREE.RepeatWrapping; v8BrainBumpTex.repeat.set(2,2);
+
+/* Sponge pores: dark pore mouths with pale rims over a pale ground (map + bump). */
+function v8SpongeCanvas(){
+  const S=256, c=document.createElement('canvas'); c.width=c.height=S;
+  const g=c.getContext('2d'), rnd=v8Rng(31337);
+  g.fillStyle='#efe9de'; g.fillRect(0,0,S,S);
+  for(let i=0;i<160;i++){ const x=rnd()*S,y=rnd()*S,r=8+rnd()*26;
+    g.fillStyle='rgba(214,198,170,'+(0.10+rnd()*0.14)+')';
+    g.beginPath(); g.arc(x,y,r,0,Math.PI*2); g.fill(); }
+  const pore=(x,y,r)=>{
+    for(const ox of [-S,0,S]) for(const oy of [-S,0,S]){
+      g.fillStyle='rgba(255,252,242,0.75)'; g.beginPath(); g.arc(x+ox,y+oy-1,r*1.25,0,Math.PI*2); g.fill();
+      g.fillStyle='rgba(74,58,42,0.72)'; g.beginPath(); g.arc(x+ox,y+oy,r,0,Math.PI*2); g.fill();
+      g.fillStyle='rgba(30,22,14,0.8)'; g.beginPath(); g.arc(x+ox,y+oy,r*0.5,0,Math.PI*2); g.fill();
+    } };
+  for(let i=0;i<140;i++) pore(rnd()*S, rnd()*S, 3+rnd()*4.5);
+  for(let i=0;i<850;i++) pore(rnd()*S, rnd()*S, 0.9+rnd()*1.9);
+  return c;
+}
+const v8SpongeCanvasEl = v8SpongeCanvas();
+const v8SpongeMapTex = new THREE.CanvasTexture(v8SpongeCanvasEl);
+v8SpongeMapTex.wrapS=v8SpongeMapTex.wrapT=THREE.RepeatWrapping; v8SpongeMapTex.repeat.set(2,2);
+v8SpongeMapTex.colorSpace=THREE.SRGBColorSpace; v8SpongeMapTex.anisotropy=4;
+const v8SpongeBumpTex = new THREE.CanvasTexture(v8SpongeCanvasEl);
+v8SpongeBumpTex.wrapS=v8SpongeBumpTex.wrapT=THREE.RepeatWrapping; v8SpongeBumpTex.repeat.set(2,2);
+
+/* Whale belly lightening: vertex colours by local height (top deepened, belly lifted past 1). */
+function v8BellyColors(geo){
+  geo.computeBoundingBox();
+  const bb=geo.boundingBox, pos=geo.attributes.position, cols=new Float32Array(pos.count*3);
+  const cTop=new THREE.Color(0.55,0.62,0.70), cMid=new THREE.Color(1,1,1), cBelly=new THREE.Color(1.14,1.11,1.04), tmp=new THREE.Color();
+  const span=Math.max(0.001, bb.max.y-bb.min.y);
+  for(let i=0;i<pos.count;i++){
+    const t=clamp((pos.getY(i)-bb.min.y)/span,0,1); // 0 belly -> 1 back
+    if(t>0.5) tmp.copy(cMid).lerp(cTop,(t-0.5)*2); else tmp.copy(cBelly).lerp(cMid,t*2);
+    cols[i*3]=tmp.r; cols[i*3+1]=tmp.g; cols[i*3+2]=tmp.b;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(cols,3));
+  return geo;
+}
+
+/* Fish surface patch: noise scale micro-sheen + scallop rows + view-aligned species sheen.
+   Fragment uses the standard material's own vMapUv / vNormal / vViewPosition (map is always set). */
+function v8PatchFish(mat, sheenHex){
+  const sheen=new THREE.Color(sheenHex);
+  mat.onBeforeCompile=(shader)=>{
+    shader.uniforms.uV8Sheen={ value:new THREE.Vector3(sheen.r,sheen.g,sheen.b) };
+    shader.fragmentShader=shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform vec3 uV8Sheen;
+        float v8Hash( vec2 p ){ return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+        float v8Noise( vec2 p ){ vec2 i = floor( p ), f = fract( p ); f = f * f * ( 3.0 - 2.0 * f );
+          return mix( mix( v8Hash( i ), v8Hash( i + vec2( 1.0, 0.0 ) ), f.x ),
+                      mix( v8Hash( i + vec2( 0.0, 1.0 ) ), v8Hash( i + vec2( 1.0, 1.0 ) ), f.x ), f.y ); }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        {
+          float v8n = v8Noise( vMapUv * vec2( 110.0, 55.0 ) );
+          float v8sc = 0.5 + 0.5 * sin( vMapUv.y * 300.0 + sin( vMapUv.x * 95.0 ) * 1.6 );
+          diffuseColor.rgb *= mix( 0.90, 1.09, v8n ) * ( 0.96 + 0.07 * v8sc );
+          vec3 v8V = normalize( vViewPosition );
+          float v8fr = pow( 1.0 - abs( dot( normalize( vNormal ), v8V ) ), 3.0 );
+          diffuseColor.rgb += uV8Sheen * v8fr * 0.20;
+        }`);
+  };
+  mat.customProgramCacheKey=()=> 'v8fish';
+  return mat;
+}
+
+/* Pearl iridescence: one smooth fresnel band (pale pink centre -> blue rim, hint of mint),
+   tinting diffuse and lifting emissive a touch at glancing angles. No stripes, no sparkle. */
+function v8PatchPearl(mat){
+  mat.onBeforeCompile=(shader)=>{
+    shader.vertexShader=shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 v8Pw; varying vec3 v8Nw;')
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        v8Pw = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;
+        v8Nw = normalize( mat3( modelMatrix ) * objectNormal );`);
+    shader.fragmentShader=shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 v8Pw; varying vec3 v8Nw;')
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+        {
+          vec3 v8V = normalize( cameraPosition - v8Pw );
+          float v8fr = pow( 1.0 - abs( dot( normalize( v8Nw ), v8V ) ), 2.0 );
+          vec3 v8irid = mix( vec3( 1.0, 0.78, 0.87 ), vec3( 0.66, 0.90, 1.0 ), v8fr );
+          v8irid = mix( v8irid, vec3( 0.82, 1.0, 0.88 ), smoothstep( 0.4, 0.95, v8fr ) * 0.45 );
+          diffuseColor.rgb = mix( diffuseColor.rgb, v8irid * 1.04, v8fr * 0.32 );
+          totalEmissiveRadiance += vec3( 1.0, 0.82, 0.92 ) * v8fr * 0.10;
+        }`);
+  };
+  mat.customProgramCacheKey=()=> 'v8pearl';
+  return mat;
+}
+
+/* Jellyfish bell: fresnel rim glow in the species glow colour (emissive pulse is driven
+   per-jelly in animate() via bellMat.emissiveIntensity). */
+function v8PatchJelly(mat, glowHex){
+  const glow=new THREE.Color(glowHex);
+  mat.onBeforeCompile=(shader)=>{
+    shader.uniforms.uV8Glow={ value:new THREE.Vector3(glow.r,glow.g,glow.b) };
+    shader.vertexShader=shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 v8Pw; varying vec3 v8Nw;')
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        v8Pw = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;
+        v8Nw = normalize( mat3( modelMatrix ) * objectNormal );`);
+    shader.fragmentShader=shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 v8Pw; varying vec3 v8Nw;\nuniform vec3 uV8Glow;')
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+        {
+          vec3 v8V = normalize( cameraPosition - v8Pw );
+          float v8fr = pow( 1.0 - abs( dot( normalize( v8Nw ), v8V ) ), 2.4 );
+          totalEmissiveRadiance += uV8Glow * v8fr * 0.55;
+        }`);
+  };
+  mat.customProgramCacheKey=()=> 'v8jelly';
+  return mat;
+}
+
+/* Kelp / sea-plant blades: base-to-tip light gradient (uv.y 0 at the foot, 1 at the tip)
+   with a faint centre vein, so blades read translucent instead of flat. */
+function v8PatchKelp(mat){
+  mat.onBeforeCompile=(shader)=>{
+    shader.vertexShader=shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 v8Kuv;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nv8Kuv = uv;');
+    shader.fragmentShader=shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 v8Kuv;')
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        {
+          float v8ky = clamp( v8Kuv.y, 0.0, 1.0 );
+          float v8vein = 1.0 - abs( v8Kuv.x - 0.5 ) * 2.0;
+          float v8grad = mix( 0.52, 1.24, pow( v8ky, 1.25 ) );
+          diffuseColor.rgb *= v8grad * ( 0.94 + 0.14 * v8vein * v8ky );
+        }`);
+  };
+  mat.customProgramCacheKey=()=> 'v8kelp';
+  return mat;
+}
+
+/* World-space detail noise + animated caustics on a MeshStandardMaterial (in place).
+   Detail/zone tint fade with fragment depth; caustics fade with fragment depth AND
+   with the shared uCaustic uniform (driven by camera depth each frame). */
+function v7PatchFloor(mat, detailAmt, causticAmt){
+  mat.onBeforeCompile = (shader)=>{
+    shader.uniforms.uTime = V7U.uTime;
+    shader.uniforms.uCaustic = V7U.uCaustic;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 v7WorldPos;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\n{ vec4 v7wp = vec4( transformed, 1.0 );\n#ifdef USE_INSTANCING\n v7wp = instanceMatrix * v7wp;\n#endif\n v7WorldPos = ( modelMatrix * v7wp ).xyz; }');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        varying vec3 v7WorldPos;
+        uniform float uTime; uniform float uCaustic;
+        float v7Hash( vec2 p ){ return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+        float v7Noise( vec2 p ){ vec2 i = floor( p ), f = fract( p ); f = f * f * ( 3.0 - 2.0 * f );
+          return mix( mix( v7Hash( i ), v7Hash( i + vec2( 1.0, 0.0 ) ), f.x ),
+                      mix( v7Hash( i + vec2( 0.0, 1.0 ) ), v7Hash( i + vec2( 1.0, 1.0 ) ), f.x ), f.y ); }
+        float v7Caustic( vec2 uv, float t ){
+          vec2 p = mod( uv * 6.28318, 6.28318 ) - 250.0;
+          vec2 i = vec2( p ); float c = 1.0; float inten = 0.005;
+          for( int n = 0; n < 4; n++ ){
+            float tt = t * ( 1.0 - ( 3.5 / float( n + 1 ) ) );
+            i = p + vec2( cos( tt - i.x ) + sin( tt + i.y ), sin( tt - i.y ) + cos( tt + i.x ) );
+            c += 1.0 / length( vec2( p.x / ( sin( i.x + tt ) / inten ), p.y / ( cos( i.y + tt ) / inten ) ) );
+          }
+          c /= 4.0; c = 1.17 - pow( c, 1.4 );
+          return pow( abs( c ), 6.0 );
+        }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        {
+          vec2 v7xz = v7WorldPos.xz;
+          float v7dist = length( cameraPosition - v7WorldPos );
+          float v7far = 1.0 - smoothstep( 30.0, 95.0, v7dist );
+          float n1 = v7Noise( v7xz * 1.35 );
+          float n2 = v7Noise( v7xz * 6.5 );
+          float rip = 0.5 + 0.5 * sin( ( v7xz.x * 0.85 + v7xz.y * 0.4 ) * 3.2 + n1 * 7.0 );
+          float v7detail = 1.0 + ( ( n1 - 0.5 ) * 0.22 + ( n2 - 0.5 ) * 0.16 + ( rip - 0.5 ) * 0.10 ) * ${detailAmt.toFixed(2)} * v7far;
+          vec3 v7tint = mix( vec3( 1.03, 1.0, 0.93 ), vec3( 0.88, 0.96, 1.05 ), smoothstep( 25.0, 85.0, -v7WorldPos.y ) );
+          diffuseColor.rgb *= v7detail * v7tint;
+          float v7frag = 1.0 - smoothstep( 50.0, 82.0, -v7WorldPos.y );
+          float vc = v7Caustic( v7xz * 0.045, uTime * 0.55 );
+          diffuseColor.rgb += vec3( 0.62, 0.88, 0.95 ) * vc * uCaustic * v7frag * v7far * ${causticAmt.toFixed(2)};
+        }`);
+  };
+  mat.customProgramCacheKey = ()=> 'v7floor' + detailAmt + '_' + causticAmt;
+  return mat;
+}
+
+/* Soft-edged additive light shaft. Plane variant fades across uv.x; cone variant
+   fades at silhouettes via the view-aligned normal term, so no hard cone edge. */
+function v7ShaftMaterial(colorHex, cone){
+  const c = new THREE.Color(colorHex);
+  const fragBody = cone
+    ? `vec3 V = normalize( cameraPosition - vWp );
+        float fr = pow( abs( dot( normalize( vN ), V ) ), 1.4 );
+        float vert = smoothstep( 0.0, 0.35, vUv.y ) * ( 0.25 + 0.55 * vUv.y ) * ( 1.0 - 0.6 * smoothstep( 0.82, 1.0, vUv.y ) );
+        float stripes = 0.82 + 0.18 * sin( vUv.x * 43.0 - uTime * 0.45 + vUv.y * 4.0 );
+        float a = uOpacity * fr * vert * stripes;`
+    : `float edge = pow( sin( vUv.x * 3.14159 ), 1.6 );
+        float vert = smoothstep( 0.0, 0.28, vUv.y ) * ( 0.3 + 0.7 * vUv.y );
+        float stripes = 0.85 + 0.15 * sin( vUv.x * 21.0 - uTime * 0.6 + vUv.y * 5.0 );
+        float a = uOpacity * edge * vert * stripes;`;
+  return new THREE.ShaderMaterial({
+    uniforms: { uTime: V7U.uTime, uOpacity: { value: 0.05 }, uColor: { value: new THREE.Vector3(c.r, c.g, c.b) } },
+    vertexShader: `varying vec2 vUv; varying vec3 vN; varying vec3 vWp;
+      void main(){ vUv = uv; vN = normalize( mat3( modelMatrix ) * normal );
+        vec4 wp = modelMatrix * vec4( position, 1.0 ); vWp = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp; }`,
+    fragmentShader: `varying vec2 vUv; varying vec3 vN; varying vec3 vWp;
+      uniform float uTime; uniform float uOpacity; uniform vec3 uColor;
+      void main(){ ${fragBody} gl_FragColor = vec4( uColor, a ); }`,
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+  });
+}
+
+/* Water surface seen from below: one trivial plane (2 triangles) that follows
+   the player in the top zone. Brightest looking straight up (Snell window). */
+let v7Surface=null, v7SurfaceMat=null;
+{
+  v7SurfaceMat = new THREE.ShaderMaterial({
+    uniforms: { uTime: V7U.uTime, uUnder: { value: 0 } },
+    vertexShader: `varying vec3 vWp;
+      void main(){ vec4 wp = modelMatrix * vec4( position, 1.0 ); vWp = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp; }`,
+    fragmentShader: `varying vec3 vWp; uniform float uTime; uniform float uUnder;
+      float v7Hash( vec2 p ){ return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+      float v7Noise( vec2 p ){ vec2 i = floor( p ), f = fract( p ); f = f * f * ( 3.0 - 2.0 * f );
+        return mix( mix( v7Hash( i ), v7Hash( i + vec2( 1.0, 0.0 ) ), f.x ),
+                    mix( v7Hash( i + vec2( 0.0, 1.0 ) ), v7Hash( i + vec2( 1.0, 1.0 ) ), f.x ), f.y ); }
+      void main(){
+        vec2 p = vWp.xz;
+        float w1 = v7Noise( p * 0.06 + vec2( uTime * 0.05, uTime * 0.033 ) );
+        float w2 = v7Noise( p * 0.22 - vec2( uTime * 0.07, uTime * 0.045 ) );
+        float sparkle = smoothstep( 0.68, 0.95, w1 * 0.55 + w2 * 0.45 );
+        vec3 V = normalize( cameraPosition - vWp );
+        float up = clamp( dot( V, vec3( 0.0, 1.0, 0.0 ) ), 0.0, 1.0 );
+        float snell = smoothstep( 0.45, 0.92, up );
+        float d = length( p - cameraPosition.xz );
+        float radial = 1.0 - smoothstep( 160.0, 360.0, d );
+        float a = uUnder * radial * ( 0.16 + 0.55 * snell + 0.42 * sparkle * snell );
+        vec3 col = mix( vec3( 0.35, 0.62, 0.78 ), vec3( 0.75, 0.95, 1.05 ), snell ) + sparkle * vec3( 0.25, 0.3, 0.3 ) * snell;
+        gl_FragColor = vec4( col, a );
+      }`,
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+  });
+  const sg = new THREE.PlaneGeometry(800, 800, 1, 1); sg.rotateX(Math.PI/2);
+  v7Surface = new THREE.Mesh(sg, v7SurfaceMat);
+  v7Surface.position.set(0, -0.65, 0); v7Surface.frustumCulled = false;
+  v7Surface.renderOrder = 4; v7Surface.name = 'v7Surface';
+  scene.add(v7Surface);
+}
+
 let floorMesh=null;
 /* ---------- sea floor (procedural heightfield) ---------- */
 function floorHeight(x,z){
@@ -53432,16 +53835,19 @@ function floorHeight(x,z){
     geo.setAttribute('color', new THREE.BufferAttribute(cols,3));
   }
   const mat = new THREE.MeshStandardMaterial({ vertexColors:true, roughness:1, flatShading:true });
+  v7PatchFloor(mat, 1.0, 1.10); // v7: sand/rock detail + caustics (world-space)
   floorMesh = new THREE.Mesh(geo, mat); floorMesh.name='seaFloor'; floorMesh.frustumCulled=false; scene.add(floorMesh);
   const sand = new THREE.Mesh(new THREE.CircleGeometry(95, 40),
     new THREE.MeshStandardMaterial({ color:0xc2b28a, roughness:1, transparent:true, opacity:0.35 }));
   sand.rotation.x=-Math.PI/2; sand.position.y=-MAX_DEPTH+0.6; scene.add(sand);
+  v7PatchFloor(sand.material, 0.7, 0.6); // v7: detail + caustics on the home sand disc
 }
 
 /* ---------- rocks (instanced) ---------- */
 {
   const rockGeo = new THREE.IcosahedronGeometry(1,0);
   const rockMat = new THREE.MeshStandardMaterial({ color:0x5d6066, roughness:0.95, flatShading:true });
+  v7PatchFloor(rockMat, 0.55, 0.0); rockMat.bumpMap=v7BumpTex; rockMat.bumpScale=0.35; // v7
   const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 130);
   const m=new THREE.Matrix4(), q=new THREE.Quaternion(), e=new THREE.Euler(), s=new THREE.Vector3();
   for(let i=0;i<130;i++){
@@ -53462,6 +53868,7 @@ const kelps=[];
 {
   const kelpMat = new THREE.MeshStandardMaterial({ color:0x2e9e5b, roughness:0.8, side:THREE.DoubleSide, emissive:0x0d3a20, emissiveIntensity:0.35 });
   const leafMat = new THREE.MeshStandardMaterial({ color:0x46c273, roughness:0.8, side:THREE.DoubleSide, emissive:0x123f22, emissiveIntensity:0.3 });
+  v8PatchKelp(kelpMat); v8PatchKelp(leafMat); // v8: base-to-tip gradient
   function kelpBlade(h,w,curve){
     const geo=new THREE.PlaneGeometry(w,h,1,10); geo.translate(0,h/2,0);
     const pp=geo.attributes.position;
@@ -53496,7 +53903,8 @@ const anemones=[];
     const a=rand(0,Math.PI*2), r=rand(5,84), x=Math.cos(a)*r, z=Math.sin(a)*r;
     const y=floorHeight(x,z);
     const col=coralCols[i%coralCols.length];
-    const mat=new THREE.MeshStandardMaterial({ color:col, roughness:0.7, emissive:col, emissiveIntensity:0.12 });
+    const cJit=new THREE.Color(col).offsetHSL(rand(-0.025,0.025), rand(-0.07,0.07), rand(-0.05,0.05)); // v7 jitter
+    const mat=new THREE.MeshStandardMaterial({ color:cJit, roughness:rand(0.55,0.85), emissive:cJit, emissiveIntensity:0.12, bumpMap:v7BumpTex, bumpScale:0.25 });
     const kind=i%3, g=new THREE.Group();
     if(kind===0){
       for(let b=0;b<8;b++){
@@ -53546,8 +53954,8 @@ const anemones=[];
 /* ---------- light rays (shallows) ---------- */
 const rays=[];
 {
-  const rayMat=new THREE.MeshBasicMaterial({ color:0xbfeaff, transparent:true, opacity:0.045,
-    blending:THREE.AdditiveBlending, depthWrite:false, side:THREE.DoubleSide });
+  const rayMat=v7ShaftMaterial(0xbfeaff, false); // v7: soft-edged swaying shaft (was flat plane)
+  rayMat.uniforms.uOpacity.value=0.10;
   for(let i=0;i<14;i++){
     const ray=new THREE.Mesh(new THREE.PlaneGeometry(rand(2,5),46), rayMat);
     ray.position.set(rand(-70,70), -18, rand(-70,70));
@@ -53929,7 +54337,8 @@ const jellies=[];
     for(let i=0;i<sp.n;i++){
       const g=new THREE.Group();
       const bellMat=new THREE.MeshStandardMaterial({ color:sp.col, emissive:sp.glow, emissiveIntensity:0.85,
-        transparent:true, opacity:0.55, roughness:0.25 });
+        transparent:true, opacity:0.40, roughness:0.25 }); // v8: more translucent bell
+      v8PatchJelly(bellMat, sp.glow); // v8: fresnel rim glow
       const bell=new THREE.Mesh(new THREE.SphereGeometry(1,14,10,0,Math.PI*2,0,Math.PI/2), bellMat);
       bell.scale.y=0.82; g.add(bell);
       const fresMat=new THREE.ShaderMaterial({
@@ -53940,9 +54349,9 @@ const jellies=[];
       const shell=new THREE.Mesh(new THREE.SphereGeometry(1.05,16,12,0,Math.PI*2,0,Math.PI/2), fresMat);
       shell.scale.y=0.86; g.add(shell);
       const core=new THREE.Mesh(new THREE.SphereGeometry(0.45,10,8),
-        new THREE.MeshBasicMaterial({ color:sp.glow }));
+        new THREE.MeshBasicMaterial({ color:sp.glow, transparent:true, opacity:0.85 })); // v8 soft inner glow
       core.position.y=0.12; g.add(core);
-      const tentMat=new THREE.MeshBasicMaterial({ color:sp.col, transparent:true, opacity:0.55 });
+      const tentMat=new THREE.MeshBasicMaterial({ color:sp.col, transparent:true, opacity:0.38 }); // v8
       const tents=[];
       for(let t=0;t<7;t++){
         const len=rand(1.8,3.2);
@@ -53959,7 +54368,7 @@ const jellies=[];
       const a=rand(0,Math.PI*2), r=rand(6,72);
       g.position.set(Math.cos(a)*r, -rand(sp.band[0],sp.band[1]), Math.sin(a)*r);
       g.scale.setScalar(sp.size*rand(0.85,1.2));
-      g.userData={ bell, shell, core, tents, phase:rand(0,Math.PI*2), baseY:g.position.y,
+      g.userData={ bell, shell, core, tents, bellMat, tentMat, phase:rand(0,Math.PI*2), baseY:g.position.y, // v8: mats for pulse glow
         driftA:rand(0,Math.PI*2), driftR:rand(0.3,1.1), cx:g.position.x, cz:g.position.z,
         radius:1.15*g.scale.x, species:si, pulse:0 };
       scene.add(g); jellies.push(g);
@@ -54061,6 +54470,11 @@ function makeFishTextures(si){
   g.beginPath(); g.arc(84,98,12.5,0,Math.PI*2); g.fill();
   g.fillStyle='#ffffff';
   g.beginPath(); g.arc(79,93,4,0,Math.PI*2); g.fill();
+  // v8: eye shine dot + warm rim arc so the eye reads at arm's length
+  g.strokeStyle='rgba(255,214,120,0.9)'; g.lineWidth=3;
+  g.beginPath(); g.arc(84,98,15,Math.PI*0.15,Math.PI*1.15); g.stroke();
+  g.fillStyle='#ffffff';
+  g.beginPath(); g.arc(88,104,3.4,0,Math.PI*2); g.fill();
   const map=new THREE.CanvasTexture(c);
   map.colorSpace=THREE.SRGBColorSpace; map.anisotropy=4;
   const emissiveMap=new THREE.CanvasTexture(ec);
@@ -54200,6 +54614,7 @@ function makeEyeGeo(){ // dark glossy eyes + white highlights, vertex-coloured
     const tex=makeFishTextures(si);
     const mat=new THREE.MeshStandardMaterial({ map:tex.map, emissiveMap:tex.emissiveMap,
       emissive:0xffffff, emissiveIntensity:(def.em!==undefined?def.em:0.3), roughness:0.48, metalness:0.22 });
+    v8PatchFish(mat, def.col); // v8: scale micro-sheen + species sheen
     const mesh=new THREE.InstancedMesh(bodyGeo, mat, def.n);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.frustumCulled=false;
@@ -54273,12 +54688,12 @@ const turtle=new THREE.Group();
 }
 const whaleShark=new THREE.Group();
 {
-  const mat=new THREE.MeshStandardMaterial({ color:0x27384a, roughness:0.9 });
-  const body=new THREE.Mesh(new THREE.SphereGeometry(2.2,14,12), mat);
+  const mat=new THREE.MeshStandardMaterial({ color:0x27384a, map:v8WhaleTex, vertexColors:true, roughness:0.9 }); // v8 mottled skin
+  const body=new THREE.Mesh(v8BellyColors(new THREE.SphereGeometry(2.2,14,12)), mat); // v8 lighter belly
   body.scale.set(1,0.82,3.4); whaleShark.add(body);
-  const tailF=new THREE.Mesh(new THREE.ConeGeometry(1.5,2.6,4), mat);
+  const tailF=new THREE.Mesh(v8BellyColors(new THREE.ConeGeometry(1.5,2.6,4)), mat); // v8: colour attr for the shared vertex-coloured mat
   tailF.position.set(0,0.4,-8.2); tailF.rotation.x=-0.5; tailF.scale.z=0.25; whaleShark.add(tailF);
-  const dorsal=new THREE.Mesh(new THREE.ConeGeometry(0.8,1.8,4), mat);
+  const dorsal=new THREE.Mesh(v8BellyColors(new THREE.ConeGeometry(0.8,1.8,4)), mat); // v8
   dorsal.position.set(0,2,0.6); dorsal.scale.z=0.3; whaleShark.add(dorsal);
   whaleShark.userData.t=0; scene.add(whaleShark);
 }
@@ -54288,13 +54703,17 @@ const PLANK_N=1600;
 const plankPos=new Float32Array(PLANK_N*3), plankVel=new Float32Array(PLANK_N*3);
 let plankGeo, plankMat, plankPoints;
 {
+  const plankCol=new Float32Array(PLANK_N*3); // v7: depth gradient (dimmer in bright shallows, brighter deep)
   for(let i=0;i<PLANK_N;i++){
     const a=rand(0,Math.PI*2), r=Math.sqrt(Math.random())*86;
     plankPos[i*3]=Math.cos(a)*r; plankPos[i*3+1]=rand(-116,-2); plankPos[i*3+2]=Math.sin(a)*r;
+    const pt=clamp((-plankPos[i*3+1]-2)/114,0,1);
+    plankCol[i*3]=0.55+0.30*pt; plankCol[i*3+1]=0.72+0.28*pt; plankCol[i*3+2]=0.78+0.22*(1-pt);
   }
   plankGeo=new THREE.BufferGeometry();
   plankGeo.setAttribute('position', new THREE.BufferAttribute(plankPos,3));
-  plankMat=new THREE.PointsMaterial({ color:0x7dffd4, size:0.85, map:softDotTex, transparent:true, opacity:0.5,
+  plankGeo.setAttribute('color', new THREE.BufferAttribute(plankCol,3));
+  plankMat=new THREE.PointsMaterial({ color:0x7dffd4, size:0.85, map:softDotTex, transparent:true, opacity:0.5, vertexColors:true,
     blending:THREE.AdditiveBlending, depthWrite:false });
   plankPoints=new THREE.Points(plankGeo, plankMat); plankPoints.frustumCulled=false; scene.add(plankPoints);
 }
@@ -54344,6 +54763,7 @@ const pearls=[];
     const g=new THREE.Group();
     const core=new THREE.Mesh(pearlGeo, new THREE.MeshStandardMaterial({ color:0xfff2fb,
       emissive:0xff9fe0, emissiveIntensity:1.4, roughness:0.25 }));
+    v8PatchPearl(core.material); // v8: fresnel iridescence (collection glow/pulse unchanged)
     g.add(core);
     const halo=new THREE.Mesh(new THREE.SphereGeometry(1.05,12,10),
       new THREE.MeshBasicMaterial({ color:0xffbdf0, transparent:true, opacity:0.22,
@@ -54379,11 +54799,13 @@ function speckleTex(base, dots){
   t.colorSpace=THREE.SRGBColorSpace; return t;
 }
 function seamount(cx,cz,topR,botR,h,topY,rockCol,sandBase,sandDots){
-  const rock=new THREE.Mesh(new THREE.CylinderGeometry(topR,botR,h,26,1),
-    new THREE.MeshStandardMaterial({ color:rockCol, roughness:1, flatShading:true }));
+  const rockMat=new THREE.MeshStandardMaterial({ color:rockCol, roughness:1, flatShading:true });
+  v7PatchFloor(rockMat, 0.7, 0.55); rockMat.bumpMap=v7BumpTex; rockMat.bumpScale=0.4; // v7
+  const rock=new THREE.Mesh(new THREE.CylinderGeometry(topR,botR,h,26,1), rockMat);
   rock.position.set(cx, topY-h/2, cz); scene.add(rock);
-  const sand=new THREE.Mesh(new THREE.CircleGeometry(topR-0.4, 26),
-    new THREE.MeshStandardMaterial({ map:speckleTex(sandBase,sandDots), roughness:1 }));
+  const sandMat=new THREE.MeshStandardMaterial({ map:speckleTex(sandBase,sandDots), roughness:1 });
+  v7PatchFloor(sandMat, 0.6, 1.25); // v7: caustic hero surface in the Gardens
+  const sand=new THREE.Mesh(new THREE.CircleGeometry(topR-0.4, 26), sandMat);
   sand.rotation.x=-Math.PI/2; sand.position.set(cx, topY+0.1, cz); scene.add(sand);
 }
 function reefBranch(parent, origin, dir, len, rad, mat, depth){
@@ -54400,7 +54822,8 @@ function reefBranch(parent, origin, dir, len, rad, mat, depth){
 }
 function reefStag(x,y,z,col,s){
   const g=new THREE.Group();
-  const mat=new THREE.MeshStandardMaterial({ color:col, roughness:0.65, emissive:col, emissiveIntensity:0.16 });
+  const cJit=new THREE.Color(col).offsetHSL(rand(-0.03,0.03), rand(-0.06,0.06), rand(-0.05,0.05)); // v7 jitter
+  const mat=new THREE.MeshStandardMaterial({ color:cJit, roughness:rand(0.5,0.8), emissive:cJit, emissiveIntensity:0.16, bumpMap:v7BumpTex, bumpScale:0.25 });
   reefBranch(g,new THREE.Vector3(0,0,0),new THREE.Vector3(0.08,1,0.05),1.4,0.30,mat,2);
   reefBranch(g,new THREE.Vector3(0.45,0,0.25),new THREE.Vector3(0.45,1,-0.2),1.0,0.22,mat,2);
   reefBranch(g,new THREE.Vector3(-0.45,0,-0.2),new THREE.Vector3(-0.5,1,0.15),0.9,0.20,mat,1);
@@ -54420,12 +54843,13 @@ function reefBrain(x,y,z,s){
   }
   geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(cols),3));
   geo.scale(1.15,0.66,1.0); geo.computeBoundingBox(); geo.translate(0,-geo.boundingBox.min.y,0); geo.computeVertexNormals();
-  const m=new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors:true, roughness:0.95, flatShading:true, emissive:0xEFA00C, emissiveIntensity:0.05 }));
+  const m=new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors:true, map:v8BrainMapTex, color:new THREE.Color().setHSL(rand(0.07,0.11), rand(0.05,0.2), rand(0.88,1.0)), roughness:0.95, flatShading:true, emissive:0xEFA00C, emissiveIntensity:0.05, bumpMap:v8BrainBumpTex, bumpScale:0.55 })); // v7+v8: voronoi groove pattern extends the bump work
   const g=new THREE.Group(); g.add(m); g.position.set(x,y,z); g.scale.setScalar(s); g.rotation.y=rand(0,3); scene.add(g);
 }
 function reefTable(x,y,z,col,s){
   const g=new THREE.Group();
-  const mat=new THREE.MeshStandardMaterial({ color:col, roughness:0.7, emissive:col, emissiveIntensity:0.12 });
+  const cJit=new THREE.Color(col).offsetHSL(rand(-0.025,0.025), rand(-0.06,0.06), rand(-0.05,0.05)); // v7 jitter
+  const mat=new THREE.MeshStandardMaterial({ color:cJit, roughness:rand(0.55,0.85), emissive:cJit, emissiveIntensity:0.12, bumpMap:v7BumpTex, bumpScale:0.25 });
   const stalk=new THREE.Mesh(new THREE.CylinderGeometry(0.22,0.4,0.9,7), mat); stalk.position.y=0.45; g.add(stalk);
   const top=new THREE.Mesh(new THREE.CylinderGeometry(1.5,1.1,0.28,9), mat); top.position.y=1.0; g.add(top);
   const rim=new THREE.Mesh(new THREE.TorusGeometry(1.42,0.09,6,18), mat); rim.rotation.x=Math.PI/2; rim.position.y=1.12; g.add(rim);
@@ -54452,6 +54876,7 @@ function reefAnem(x,y,z,baseCol,tipCol,glow,s){
 }
 const reefKelpMatA=new THREE.MeshStandardMaterial({ color:0x2e9e5b, roughness:0.8, side:THREE.DoubleSide, emissive:0x0d3a20, emissiveIntensity:0.35 });
 const reefKelpMatB=new THREE.MeshStandardMaterial({ color:0x46c273, roughness:0.8, side:THREE.DoubleSide, emissive:0x123f22, emissiveIntensity:0.3 });
+v8PatchKelp(reefKelpMatA); v8PatchKelp(reefKelpMatB); // v8: base-to-tip gradient
 function reefKelp(x,y,z,n,h){
   for(let i=0;i<n;i++){
     const g=new THREE.Group();
@@ -54494,7 +54919,8 @@ function reefStar(x,y,z,rot,s,col){
 }
 function reefSponge(x,y,z,col,s){
   const g=new THREE.Group();
-  const mat=new THREE.MeshStandardMaterial({ color:col, roughness:0.85, side:THREE.DoubleSide, emissive:col, emissiveIntensity:0.08 });
+  const cJit=new THREE.Color(col).offsetHSL(rand(-0.03,0.03), rand(-0.06,0.06), rand(-0.05,0.05)); // v7 jitter
+  const mat=new THREE.MeshStandardMaterial({ color:cJit, map:v8SpongeMapTex, roughness:rand(0.7,0.95), side:THREE.DoubleSide, emissive:cJit, emissiveIntensity:0.08, bumpMap:v8SpongeBumpTex, bumpScale:0.5 }); // v8: pore speckle over the v7 bump approach
   const tube=new THREE.Mesh(new THREE.CylinderGeometry(0.42,0.55,1.7,9,1,true), mat); tube.position.y=0.85; g.add(tube);
   const rim=new THREE.Mesh(new THREE.TorusGeometry(0.42,0.07,6,14), mat); rim.rotation.x=Math.PI/2; rim.position.y=1.7; g.add(rim);
   const tube2=new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.4,1.1,8,1,true), mat);
@@ -54509,10 +54935,9 @@ function reefRay(x,yCentre,z,r,h,op,tilt){
     cols.push(f,f,f);
   }
   geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(cols),3));
-  const m=new THREE.MeshBasicMaterial({ color:0xFFF3D6, vertexColors:true, transparent:true, opacity:op,
-    blending:THREE.AdditiveBlending, depthWrite:false, side:THREE.DoubleSide, fog:false });
+  const m=v7ShaftMaterial(0xFFF3D6, true); m.uniforms.uOpacity.value=op*2.0; // v7 soft cone shaft
   const cone=new THREE.Mesh(geo,m); cone.position.set(x,yCentre,z); cone.rotation.set(0.1,0,tilt); cone.renderOrder=5;
-  scene.add(cone); reefRayMats.push({ m, base:op, phase:rand(0,6) });
+  scene.add(cone); reefRayMats.push({ m, base:op, phase:rand(0,6), cone, tilt });
 }
 function reefBubbleColumn(cx,cz){
   const N=42, pp=new Float32Array(N*3), spd=new Float32Array(N);
@@ -54541,6 +54966,7 @@ function makeReefSchool(cx,cy,cz,R,n,si,speed,size){
   const tex=makeFishTextures(si);
   const bodyMat=new THREE.MeshStandardMaterial({ map:tex.map, emissiveMap:tex.emissiveMap, emissive:0xffffff,
     emissiveIntensity: si===0?0.18:0.5, roughness:0.5, metalness:0.2 });
+  v8PatchFish(bodyMat, [0xffc46b,0x6bd5ff,0xc9b8ff][si]||0xffffff); // v8
   const body=new THREE.InstancedMesh(makeFishBodyGeo(), bodyMat, n);
   body.instanceMatrix.setUsage(THREE.DynamicDrawUsage); body.frustumCulled=false; scene.add(body);
   const finMat=new THREE.MeshStandardMaterial({ map:makeFinTexture(si), transparent:true, side:THREE.DoubleSide,
@@ -54609,7 +55035,9 @@ function updateReefs(dt){
   reefKelps.forEach(k=>{ k.g.rotation.x=Math.sin(elapsed*0.7+k.phase)*0.07;
                          k.g.rotation.z=Math.cos(elapsed*0.55+k.phase)*0.09; });
   reefAnems.forEach(a=>{ a.tips.forEach((t,ti)=>{ t.rotation.x=Math.sin(elapsed*1.4+a.phase+ti)*0.3; }); });
-  reefRayMats.forEach(r=>{ r.m.opacity=r.base*(0.85+0.18*Math.sin(elapsed*0.55+r.phase)); });
+  reefRayMats.forEach(r=>{ const df=clamp((36-(-player.position.y))/8,0,1); // v7: shafts only in bright water
+    r.m.uniforms.uOpacity.value=r.base*2.0*df*(0.85+0.18*Math.sin(elapsed*0.55+r.phase));
+    if(r.cone) r.cone.rotation.z=r.tilt+Math.sin(elapsed*0.4+r.phase)*0.045; });
   if(wallGlowMat) wallGlowMat.opacity=0.55+0.25*Math.sin(elapsed*1.6);
   if(reefBubbles){
     const bp=reefBubbles.geo.attributes.position;
@@ -54655,7 +55083,7 @@ function updateReefs(dt){
 const player=new THREE.Group();
 const playerState={ vel:new THREE.Vector3(), yaw:Math.PI, pitch:0, bounceGlow:0 };
 {
-  const hullMat=new THREE.MeshStandardMaterial({ color:0xffc45e, roughness:0.38, metalness:0.55, emissive:0x1a0f00, emissiveIntensity:0.6 });
+  const hullMat=new THREE.MeshStandardMaterial({ color:0xffc45e, map:v8HullMapTex, roughnessMap:v8HullRoughTex, bumpMap:v8HullBumpTex, bumpScale:0.25, roughness:0.95, metalness:0.38, emissive:0x1a0f00, emissiveIntensity:0.6 }); // v8: shared panel/brushed/rivet texture set
   const hull=new THREE.Mesh(new THREE.SphereGeometry(0.85,18,14), hullMat);
   hull.scale.set(1,0.9,1.35); player.add(hull);
   const dome=new THREE.Mesh(new THREE.SphereGeometry(0.5,14,10,0,Math.PI*2,0,Math.PI/2),
@@ -54853,9 +55281,11 @@ const v6AnemGeo=new THREE.ConeGeometry(0.42,0.95,6);
 const v6RockGeo=new THREE.IcosahedronGeometry(1,0);
 const v6GrassMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.9 });
 const v6KelpMat=new THREE.MeshStandardMaterial({ color:0x2e9e5b, roughness:0.8, side:THREE.DoubleSide, emissive:0x0d3a20, emissiveIntensity:0.35 });
+v8PatchKelp(v6GrassMat); v8PatchKelp(v6KelpMat); // v8: chunk grass/kelp base-to-tip gradient
 const v6BitsMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.85, flatShading:true });
 const v6AnemMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.7, emissive:0x33102a, emissiveIntensity:0.4 });
 const v6RockMat=new THREE.MeshStandardMaterial({ color:0x5d6066, roughness:0.95, flatShading:true });
+v7PatchFloor(v6RockMat, 0.55, 0.6); v6RockMat.bumpMap=v7BumpTex; v6RockMat.bumpScale=0.4; v6BitsMat.bumpMap=v7BumpTex; v6BitsMat.bumpScale=0.3; // v7
 const V6_CORAL_COLS=[0xff7e5f,0xffb26b,0xe86fd0,0x8fd0ff,0xffe066,0x7fe0b2];
 const V6_ANEM_COLS=[0xff9fd8,0xc9a0ff,0x8ff2ff,0xffb3a0];
 
@@ -54887,6 +55317,7 @@ function v6GetSpeciesKit(si){
     const tex=makeFishTextures(si);
     const mat=new THREE.MeshStandardMaterial({ map:tex.map, emissiveMap:tex.emissiveMap,
       emissive:0xffffff, emissiveIntensity:V6_SPECIES_EM[si], roughness:0.48, metalness:0.22 });
+    v8PatchFish(mat, V6_SPECIES_COL[si]); // v8: chunk ambient fish get the same surface
     const finMat=new THREE.MeshStandardMaterial({ map:makeFinTexture(si), transparent:true,
       side:THREE.DoubleSide, roughness:0.55, metalness:0.1, depthWrite:false,
       emissive:V6_SPECIES_COL[si], emissiveIntensity:0.12 });
@@ -54964,7 +55395,7 @@ function v6GenChunk(cx,cz){
       const slopeY=d=> mount.base + mount.H*(1-(d-mount.topR)/Math.max(1,(mount.R-mount.topR)));
       for(let i=0;i<10;i++){ const a=rng()*Math.PI*2, d=mount.R*0.5;
         bits.push({ x:mount.x+Math.cos(a)*d, y:slopeY(d)+0.2, z:mount.z+Math.sin(a)*d,
-                    ry:rng()*3, s:R(0.8,1.7), c:new THREE.Color(V6_CORAL_COLS[Math.floor(rng()*6)]) }); }
+                    ry:rng()*3, s:R(0.8,1.7), c:new THREE.Color(V6_CORAL_COLS[Math.floor(rng()*6)]).offsetHSL((Math.random()-0.5)*0.06,(Math.random()-0.5)*0.10,(Math.random()-0.5)*0.08) }); } // v7 jitter
       for(let i=0;i<14;i++){ const a=rng()*Math.PI*2, d=mount.R*0.8;
         grass.push({ x:mount.x+Math.cos(a)*d, y:slopeY(d), z:mount.z+Math.sin(a)*d,
                      ry:rng()*3, s:R(0.8,1.3), sy:R(0.9,1.6),
@@ -54996,17 +55427,18 @@ function v6GenChunk(cx,cz){
   for(let i=0;i<nBits;i++){
     const x=wx+rng()*V6_CHUNK, z=wz+rng()*V6_CHUNK;
     bits.push({ x, y:groundY(x,z)+0.15, z, ry:rng()*3, s:R(0.5,1.6),
-                c:new THREE.Color(V6_CORAL_COLS[Math.floor(rng()*6)]) });
+                c:new THREE.Color(V6_CORAL_COLS[Math.floor(rng()*6)]).offsetHSL((Math.random()-0.5)*0.06,(Math.random()-0.5)*0.10,(Math.random()-0.5)*0.08) }); // v7 jitter
   }
   for(let i=0;i<nAnem;i++){
     const x=wx+rng()*V6_CHUNK, z=wz+rng()*V6_CHUNK;
     anem.push({ x, y:groundY(x,z)+0.3, z, ry:rng()*3, s:R(0.6,1.4),
-                c:new THREE.Color(V6_ANEM_COLS[Math.floor(rng()*4)]) });
+                c:new THREE.Color(V6_ANEM_COLS[Math.floor(rng()*4)]).offsetHSL((Math.random()-0.5)*0.04,(Math.random()-0.5)*0.08,(Math.random()-0.5)*0.06) }); // v7 jitter
   }
   const nRocks=3+Math.floor(rng()*6);
   for(let i=0;i<nRocks;i++){
     const x=wx+rng()*V6_CHUNK, z=wz+rng()*V6_CHUNK, s=R(0.6,3.2);
-    rocks.push({ x, y:groundY(x,z)+s*0.2, z, ry:rng()*3, rx:rng()*3, s, sy:s*R(0.5,0.9) });
+    rocks.push({ x, y:groundY(x,z)+s*0.2, z, ry:rng()*3, rx:rng()*3, s, sy:s*R(0.5,0.9),
+                 c:new THREE.Color().setHSL(0.08+Math.random()*0.05, Math.random()*0.12, 0.32+Math.random()*0.18) }); // v7 per-rock tint
   }
 
   const ims=[ v6BuildIM(v6TuftGeo, v6GrassMat, grass), v6BuildIM(v6KelpGeo, v6KelpMat, kelp),
@@ -55179,16 +55611,16 @@ function v6MakeRay(scale){
 const v6Whales=[];
 function v6MakeWhale(){
   const g=new THREE.Group();
-  const mat=new THREE.MeshStandardMaterial({ color:0x51748f, roughness:0.85 });
-  const bellyMat=new THREE.MeshStandardMaterial({ color:0x9fb8c8, roughness:0.9 });
-  const body=new THREE.Mesh(new THREE.SphereGeometry(2.2,16,12), mat);
+  const mat=new THREE.MeshStandardMaterial({ color:0x51748f, map:v8WhaleTex, vertexColors:true, roughness:0.85 }); // v8 mottled skin
+  const bellyMat=new THREE.MeshStandardMaterial({ color:0x9fb8c8, map:v8WhaleTex, roughness:0.9 }); // v8
+  const body=new THREE.Mesh(v8BellyColors(new THREE.SphereGeometry(2.2,16,12)), mat); // v8 lighter belly
   body.scale.set(0.95,0.85,3.1); g.add(body);
   const belly=new THREE.Mesh(new THREE.SphereGeometry(2.0,14,10), bellyMat);
   belly.scale.set(0.85,0.7,2.9); belly.position.y=-0.45; g.add(belly);
   const flukePivot=new THREE.Group(); flukePivot.position.set(0,0.1,6.4); g.add(flukePivot);
-  const stock=new THREE.Mesh(new THREE.CylinderGeometry(0.34,0.55,1.8,7), mat);
+  const stock=new THREE.Mesh(v8BellyColors(new THREE.CylinderGeometry(0.34,0.55,1.8,7)), mat); // v8 colour attr
   stock.rotation.x=Math.PI/2; stock.position.z=0.8; flukePivot.add(stock);
-  const fluke=new THREE.Mesh(new THREE.BoxGeometry(3.9,0.16,1.25), mat);
+  const fluke=new THREE.Mesh(v8BellyColors(new THREE.BoxGeometry(3.9,0.16,1.25)), mat); // v8 colour attr
   fluke.position.z=1.9; flukePivot.add(fluke);
   const finMat2=new THREE.MeshStandardMaterial({ color:0x46647e, roughness:0.85 });
   [[-1,1],[1,-1]].forEach(p=>{
@@ -55371,7 +55803,12 @@ function animate(){
   scene.fog.density=lerp(zA.fog, zB.fog, blend);
   hemi.intensity=lerp(zA.hemi, zB.hemi, blend);
   sun.intensity=lerp(zA.sun, zB.sun, blend);
-  rays.forEach(r=>{ r.material.opacity=0.045*(1-clamp(depth/45,0,1)); });
+  rays.forEach(r=>{ r.material.uniforms.uOpacity.value=0.10*(1-clamp(depth/45,0,1)); // v7 shaft shader + sway
+    r.rotation.z=0.3+Math.sin(elapsed*0.3+r.position.x*0.06+r.position.z*0.04)*0.07; });
+  V7U.uTime.value=elapsed; // v7 shared shader clock
+  V7U.uCaustic.value=clamp((34-depth)/12,0,1); // v7: caustics gone by the Twilight Reef, absent in the Deep
+  if(v7Surface){ v7Surface.position.set(player.position.x,-0.65,player.position.z);
+    v7SurfaceMat.uniforms.uUnder.value=clamp(-camera.position.y/1.4,0,1)*clamp((32-depth)/10,0,1); }
   const surfB=clamp((3-depth)/3,0,1); // Zone 0: grade toward dusk surface palette
   if(surfB>0){ scene.background.lerp(DUSK_BG, surfB*0.85); scene.fog.color.copy(scene.background);
     hemi.intensity=lerp(hemi.intensity, 1.05, surfB); }
@@ -55401,6 +55838,8 @@ function animate(){
     u.bell.scale.set(1+0.16*pulse, 0.82-0.13*pulse, 1+0.16*pulse);
     if(u.shell) u.shell.scale.set((1+0.16*pulse)*1.05, (0.82-0.13*pulse)*1.05, (1+0.16*pulse)*1.05);
     u.core.scale.setScalar(0.9+0.3*pulse);
+    if(u.bellMat) u.bellMat.emissiveIntensity=0.68+0.5*pulse; // v8: inner glow pulses with the swim pulse
+    if(u.tentMat) u.tentMat.opacity=0.32+0.12*pulse; // v8: tentacles stay slightly transparent
     u.tents.forEach((t,ti)=>{ t.rotation.x=Math.sin(elapsed*1.3+u.phase+ti)*0.16; t.rotation.z=Math.cos(elapsed*1.1+u.phase+ti)*0.16; });
     j.position.x=u.cx+Math.sin(elapsed*0.11+u.driftA)*u.driftR*3;
     j.position.z=u.cz+Math.cos(elapsed*0.09+u.driftA)*u.driftR*3;
@@ -55508,9 +55947,10 @@ function animate(){
 
   /* --- plankton drift + pulse velocities --- */
   for(let i=0;i<PLANK_N;i++){
-    plankPos[i*3]   += plankVel[i*3]*dt + Math.sin(elapsed*0.5+i)*dt*0.12;
-    plankPos[i*3+1] += plankVel[i*3+1]*dt + dt*0.08;
-    plankPos[i*3+2] += plankVel[i*3+2]*dt;
+    const pDrift=0.16-0.09*clamp(-plankPos[i*3+1]/120,0,1); // v7: slow depth-graded drift
+    plankPos[i*3]   += plankVel[i*3]*dt + Math.sin(elapsed*0.5+i)*dt*0.12 + Math.sin(elapsed*0.11+i*0.37)*dt*pDrift;
+    plankPos[i*3+1] += plankVel[i*3+1]*dt + dt*0.08 + Math.sin(elapsed*0.23+i*0.61)*dt*0.05;
+    plankPos[i*3+2] += plankVel[i*3+2]*dt + Math.cos(elapsed*0.09+i*0.53)*dt*pDrift*0.7;
     plankVel[i*3]*=Math.pow(0.1,dt); plankVel[i*3+1]*=Math.pow(0.1,dt); plankVel[i*3+2]*=Math.pow(0.1,dt);
     if(plankPos[i*3+1]>-1) plankPos[i*3+1]=-116;
     const pr=Math.hypot(plankPos[i*3],plankPos[i*3+2]);
