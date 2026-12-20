@@ -53622,9 +53622,9 @@ function v8PatchFish(mat, sheenHex){
   return mat;
 }
 
-/* Pearl iridescence: one smooth fresnel band (pale pink centre -> blue rim, hint of mint),
-   tinting diffuse and lifting emissive a touch at glancing angles. No stripes, no sparkle. */
-function v8PatchPearl(mat){
+/* Pearl nacre (v9): one smooth fresnel band (pink-cream centre -> pale blue rim, hint of mint)
+   tinting diffuse only. The emissive blow-out is gone — the pearl is lit like everything else. */
+function v9PatchPearl(mat){
   mat.onBeforeCompile=(shader)=>{
     shader.vertexShader=shader.vertexShader
       .replace('#include <common>', '#include <common>\nvarying vec3 v8Pw; varying vec3 v8Nw;')
@@ -53636,14 +53636,18 @@ function v8PatchPearl(mat){
       .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
         {
           vec3 v8V = normalize( cameraPosition - v8Pw );
-          float v8fr = pow( 1.0 - abs( dot( normalize( v8Nw ), v8V ) ), 2.0 );
-          vec3 v8irid = mix( vec3( 1.0, 0.78, 0.87 ), vec3( 0.66, 0.90, 1.0 ), v8fr );
-          v8irid = mix( v8irid, vec3( 0.82, 1.0, 0.88 ), smoothstep( 0.4, 0.95, v8fr ) * 0.45 );
-          diffuseColor.rgb = mix( diffuseColor.rgb, v8irid * 1.04, v8fr * 0.32 );
-          totalEmissiveRadiance += vec3( 1.0, 0.82, 0.92 ) * v8fr * 0.10;
+          vec3 v8N = normalize( v8Nw );
+          float v8fr = pow( 1.0 - abs( dot( v8N, v8V ) ), 2.0 );
+          vec3 v8irid = mix( vec3( 1.0, 0.94, 0.89 ), vec3( 1.0, 0.85, 0.93 ), v8fr );
+          v8irid = mix( v8irid, vec3( 0.92, 0.98, 0.95 ), smoothstep( 0.55, 0.95, v8fr ) * 0.08 );
+          diffuseColor.rgb = mix( diffuseColor.rgb, v8irid, 0.62 + v8fr * 0.30 );
+          vec3 v8L = normalize( vec3( 0.45, 0.75, 0.35 ) );
+          float v8spec = pow( max( dot( reflect( -v8L, v8N ), v8V ), 0.0 ), 90.0 );
+          float v8sheen = pow( max( dot( normalize( v8L + v8V ), v8N ), 0.0 ), 8.0 );
+          totalEmissiveRadiance += vec3( 1.0, 0.93, 0.90 ) * v8spec * 0.90 + vec3( 1.0, 0.84, 0.89 ) * v8sheen * 0.32 + vec3( 0.48, 0.24, 0.32 ) * v8fr * 0.32 + vec3( 0.36, 0.28, 0.32 );
         }`);
   };
-  mat.customProgramCacheKey=()=> 'v8pearl';
+  mat.customProgramCacheKey=()=> 'v10pearl';
   return mat;
 }
 
@@ -53675,8 +53679,19 @@ function v8PatchJelly(mat, glowHex){
    with a faint centre vein, so blades read translucent instead of flat. */
 function v8PatchKelp(mat){
   mat.onBeforeCompile=(shader)=>{
+    shader.uniforms.uTime = V7U.uTime; // v9: shared clock for the vertex sway
     shader.vertexShader=shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec2 v8Kuv;')
+      .replace('#include <common>', '#include <common>\nvarying vec2 v8Kuv;\nuniform float uTime;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        { float v9sw = clamp( uv.y, 0.0, 1.0 ); float v9ph = 0.0;
+          #ifdef USE_INSTANCING
+            v9ph = instanceMatrix[3].x * 0.37 + instanceMatrix[3].z * 0.53;
+          #else
+            v9ph = ( modelMatrix * vec4( 0.0, 0.0, 0.0, 1.0 ) ).x * 0.37 + ( modelMatrix * vec4( 0.0, 0.0, 0.0, 1.0 ) ).z * 0.53;
+          #endif
+          float v9bend = sin( uTime * 0.85 + v9ph ) * 0.75 + sin( uTime * 0.53 + v9ph * 1.7 ) * 0.35;
+          transformed.x += v9bend * v9sw * v9sw * 0.22;
+          transformed.z += v9bend * v9sw * v9sw * 0.13; }`)
       .replace('#include <project_vertex>', '#include <project_vertex>\nv8Kuv = uv;');
     shader.fragmentShader=shader.fragmentShader
       .replace('#include <common>', '#include <common>\nvarying vec2 v8Kuv;')
@@ -53695,7 +53710,7 @@ function v8PatchKelp(mat){
 /* World-space detail noise + animated caustics on a MeshStandardMaterial (in place).
    Detail/zone tint fade with fragment depth; caustics fade with fragment depth AND
    with the shared uCaustic uniform (driven by camera depth each frame). */
-function v7PatchFloor(mat, detailAmt, causticAmt){
+function v7PatchFloor(mat, detailAmt, causticAmt, rippleAmt){
   mat.onBeforeCompile = (shader)=>{
     shader.uniforms.uTime = V7U.uTime;
     shader.uniforms.uCaustic = V7U.uCaustic;
@@ -53732,12 +53747,15 @@ function v7PatchFloor(mat, detailAmt, causticAmt){
           float v7detail = 1.0 + ( ( n1 - 0.5 ) * 0.22 + ( n2 - 0.5 ) * 0.16 + ( rip - 0.5 ) * 0.10 ) * ${detailAmt.toFixed(2)} * v7far;
           vec3 v7tint = mix( vec3( 1.03, 1.0, 0.93 ), vec3( 0.88, 0.96, 1.05 ), smoothstep( 25.0, 85.0, -v7WorldPos.y ) );
           diffuseColor.rgb *= v7detail * v7tint;
+          float v7near = 1.0 - smoothstep( 5.0, 15.0, v7dist ); // v9 sand micro-ripple: near camera only
+          float v7rip = sin( dot(v7xz, vec2( 0.83, 0.55 )) * 9.0 + n1 * 6.0 );
+          diffuseColor.rgb *= 1.0 + v7rip * 0.055 * ${(rippleAmt||0).toFixed(2)} * v7near;
           float v7frag = 1.0 - smoothstep( 50.0, 82.0, -v7WorldPos.y );
           float vc = v7Caustic( v7xz * 0.045, uTime * 0.55 );
           diffuseColor.rgb += vec3( 0.62, 0.88, 0.95 ) * vc * uCaustic * v7frag * v7far * ${causticAmt.toFixed(2)};
         }`);
   };
-  mat.customProgramCacheKey = ()=> 'v7floor' + detailAmt + '_' + causticAmt;
+  mat.customProgramCacheKey = ()=> 'v7floor' + detailAmt + '_' + causticAmt + '_' + (rippleAmt||0);
   return mat;
 }
 
@@ -53792,9 +53810,10 @@ let v7Surface=null, v7SurfaceMat=null;
         float up = clamp( dot( V, vec3( 0.0, 1.0, 0.0 ) ), 0.0, 1.0 );
         float snell = smoothstep( 0.45, 0.92, up );
         float d = length( p - cameraPosition.xz );
-        float radial = 1.0 - smoothstep( 160.0, 360.0, d );
-        float a = uUnder * radial * ( 0.16 + 0.55 * snell + 0.42 * sparkle * snell );
-        vec3 col = mix( vec3( 0.35, 0.62, 0.78 ), vec3( 0.75, 0.95, 1.05 ), snell ) + sparkle * vec3( 0.25, 0.3, 0.3 ) * snell;
+        float radial = 1.0 - smoothstep( 80.0, 260.0, d );
+        float horizon = smoothstep( 0.04, 0.50, up ); // v9: grazing view fades out, no hard horizon edge
+        float a = uUnder * radial * horizon * ( 0.02 + 0.55 * snell + 0.42 * sparkle * snell );
+        vec3 col = mix( vec3( 0.35, 0.62, 0.78 ), vec3( 0.75, 0.95, 1.05 ), snell ) + sparkle * vec3( 0.25, 0.3, 0.3 ) * snell + vec3( 0.32, 0.38, 0.36 ) * pow( snell, 3.0 ); // v9: bright soft Snell disc overhead
         gl_FragColor = vec4( col, a );
       }`,
     transparent: true, depthWrite: false, side: THREE.DoubleSide,
@@ -53835,19 +53854,19 @@ function floorHeight(x,z){
     geo.setAttribute('color', new THREE.BufferAttribute(cols,3));
   }
   const mat = new THREE.MeshStandardMaterial({ vertexColors:true, roughness:1, flatShading:true });
-  v7PatchFloor(mat, 1.0, 1.10); // v7: sand/rock detail + caustics (world-space)
+  v7PatchFloor(mat, 1.0, 1.10, 0.8); // v7: sand/rock detail + caustics (world-space); v9: + near ripple
   floorMesh = new THREE.Mesh(geo, mat); floorMesh.name='seaFloor'; floorMesh.frustumCulled=false; scene.add(floorMesh);
   const sand = new THREE.Mesh(new THREE.CircleGeometry(95, 40),
     new THREE.MeshStandardMaterial({ color:0xc2b28a, roughness:1, transparent:true, opacity:0.35 }));
   sand.rotation.x=-Math.PI/2; sand.position.y=-MAX_DEPTH+0.6; scene.add(sand);
-  v7PatchFloor(sand.material, 0.7, 0.6); // v7: detail + caustics on the home sand disc
+  v7PatchFloor(sand.material, 0.7, 0.6, 0.6); // v7: detail + caustics on the home sand disc; v9: + near ripple
 }
 
 /* ---------- rocks (instanced) ---------- */
 {
   const rockGeo = new THREE.IcosahedronGeometry(1,0);
   const rockMat = new THREE.MeshStandardMaterial({ color:0x5d6066, roughness:0.95, flatShading:true });
-  v7PatchFloor(rockMat, 0.55, 0.0); rockMat.bumpMap=v7BumpTex; rockMat.bumpScale=0.35; // v7
+  v7PatchFloor(rockMat, 0.55, 0.55); rockMat.bumpMap=v7BumpTex; rockMat.bumpScale=0.35; // v7; v9: caustics on rocks too
   const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 130);
   const m=new THREE.Matrix4(), q=new THREE.Quaternion(), e=new THREE.Euler(), s=new THREE.Vector3();
   for(let i=0;i<130;i++){
@@ -53905,6 +53924,7 @@ const anemones=[];
     const col=coralCols[i%coralCols.length];
     const cJit=new THREE.Color(col).offsetHSL(rand(-0.025,0.025), rand(-0.07,0.07), rand(-0.05,0.05)); // v7 jitter
     const mat=new THREE.MeshStandardMaterial({ color:cJit, roughness:rand(0.55,0.85), emissive:cJit, emissiveIntensity:0.12, bumpMap:v7BumpTex, bumpScale:0.25 });
+    v7PatchFloor(mat, 0.35, 0.5); // v9: caustics extend onto corals (same depth fade as the floor)
     const kind=i%3, g=new THREE.Group();
     if(kind===0){
       for(let b=0;b<8;b++){
@@ -53931,6 +53951,7 @@ const anemones=[];
   }
   const anemMat=new THREE.MeshStandardMaterial({ color:0xff8fd8, roughness:0.6, emissive:0xff4fc3, emissiveIntensity:0.25 });
   const baseMat=new THREE.MeshStandardMaterial({ color:0x7a4a8c, roughness:0.9 });
+  v7PatchFloor(anemMat, 0.3, 0.4); v7PatchFloor(baseMat, 0.4, 0.4); // v9: caustics on anemones
   for(let i=0;i<30;i++){
     const a=rand(0,Math.PI*2), r=rand(5,80), x=Math.cos(a)*r, z=Math.sin(a)*r;
     const g=new THREE.Group();
@@ -54036,6 +54057,16 @@ function wetWoodTexture(){ /* donor plank approach, recolored dark + wet */
   /* wet sheen blotches near the bottom of each plank */
   for(let i=0;i<130;i++){ g.fillStyle='rgba(120,190,220,'+(0.03+rnd()*0.05)+')';
     g.beginPath(); g.ellipse(rnd()*512, rnd()*512, 8+rnd()*30, 3+rnd()*7, 0, 0, Math.PI*2); g.fill(); }
+  /* v10 item4: knots, nail heads at plank ends, worn pale rub patches (per-plank variation) */
+  for(let p=0;p<8;p++){ const y=p*64;
+    for(let k=0;k<3;k++){ const kx=30+rnd()*450, ky=y+14+rnd()*36;
+      g.fillStyle='rgba(24,14,6,0.75)'; g.beginPath(); g.ellipse(kx,ky,5+rnd()*5,3+rnd()*3,0,0,Math.PI*2); g.fill();
+      g.strokeStyle='rgba(180,140,90,0.5)'; g.lineWidth=1.4; g.beginPath(); g.ellipse(kx,ky,9+rnd()*6,5+rnd()*4,0,0,Math.PI*2); g.stroke(); }
+    for(let k=0;k<26;k++){ g.fillStyle='rgba(215,185,140,'+(0.05+rnd()*0.10)+')';
+      g.fillRect(rnd()*512, y+4+rnd()*52, 20+rnd()*90, 1.5+rnd()*3); }
+    [[14,y+10],[14,y+54],[498,y+10],[498,y+54]].forEach(n=>{ g.fillStyle='rgba(18,14,10,0.85)';
+      g.beginPath(); g.arc(n[0],n[1],2.4,0,Math.PI*2); g.fill();
+      g.fillStyle='rgba(230,210,170,0.7)'; g.beginPath(); g.arc(n[0]-0.8,n[1]-0.8,0.9,0,Math.PI*2); g.fill(); }); }
   const t=new THREE.CanvasTexture(c); t.wrapS=t.wrapT=THREE.RepeatWrapping;
   t.colorSpace=THREE.SRGBColorSpace; return t;
 }
@@ -54099,6 +54130,22 @@ let surfGeo, surfPos;
   const cliff=new THREE.Mesh(new THREE.BoxGeometry(230,46,4),
     new THREE.MeshStandardMaterial({ color:0x39424e, roughness:1, flatShading:true }));
   cliff.position.set(0,-21.7,57); cliff.name='harborCliff'; scene.add(cliff);
+  /* v10 item2: distant hazy mountain ridges behind the harbor (outside playable space, z>=135) */
+  function v10Ridge(z, maxH, seed, colHex){
+    const pts=[], idx=[], tops=[];
+    for(let i=0;i<=20;i++){ const x=-170+i*17;
+      const h=maxH*(0.22+0.78*Math.abs(Math.sin(i*1.7+seed)*0.6+Math.sin(i*0.53+seed*2.1)*0.4));
+      tops.push([x, -4+h]); pts.push(x,-8,z, x,tops[i][1],z); }
+    for(let i=0;i<20;i++){ const a=i*2; idx.push(a,a+1,a+2, a+1,a+3,a+2); }
+    const g=new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pts),3));
+    g.setIndex(idx); g.computeVertexNormals();
+    const m=new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color:colHex, side:THREE.DoubleSide, fog:true }));
+    m.name='harborMountains'; scene.add(m); return m;
+  }
+  v10Ridge(138, 17, 1.7, 0x48637e);
+  v10Ridge(168, 26, 4.1, 0x6d8dab);
+  v10Ridge(205, 36, 8.4, 0x92aec4);
 }
 
 /* ---------- grass shore: blade clusters waving in the wind (donor r6 form) ---------- */
@@ -54131,8 +54178,9 @@ let dockLight=null; const dockGlowMats=[];
 {
   const dock=new THREE.Group(); dock.name='harborDock';
   const woodTex=wetWoodTexture(); woodTex.repeat.set(1,3);
-  const woodMat=new THREE.MeshStandardMaterial({ map:woodTex, roughness:0.92 });
-  const postMat=new THREE.MeshStandardMaterial({ color:0x2e2013, roughness:1 });
+  const woodMat=new THREE.MeshStandardMaterial({ map:woodTex, bumpMap:woodTex, bumpScale:0.6, roughness:0.92 });
+  const postTex=wetWoodTexture(); postTex.repeat.set(3,1);
+  const postMat=new THREE.MeshStandardMaterial({ map:postTex, bumpMap:postTex, bumpScale:0.8, color:0xd6bd9e, roughness:1 }); // v10 item4: grain+worn variation on posts/beams/poles; v10-fix: lifted tint so grain reads
   const deck=new THREE.Mesh(new THREE.BoxGeometry(5.2,0.35,16), woodMat);
   deck.position.set(0,0.95,0); dock.add(deck);
   [-2.45,2.45].forEach(x=>{ const beam=new THREE.Mesh(new THREE.BoxGeometry(0.3,0.3,16), postMat);
@@ -54148,7 +54196,7 @@ let dockLight=null; const dockGlowMats=[];
     pole.position.set(p[0],2.05,p[1]); dock.add(pole);
     const lamp=new THREE.Mesh(new THREE.SphereGeometry(0.17,10,8), glassMat);
     lamp.position.set(p[0],3.2,p[1]); dock.add(lamp);
-    if(li===0){ dockLight=new THREE.PointLight(0xffb85e, 24, 24, 1.6);
+    if(li===0){ dockLight=new THREE.PointLight(0xffb85e, 38, 34, 1.6); // v10-fix: wider/brighter dock spill so dock grain + nearest cottage read
       dockLight.position.set(p[0],3.2,p[1]); dock.add(dockLight); }
   });
   /* mooring cleats + a rope coil: small dock dressing */
@@ -54164,14 +54212,16 @@ const harborBoat=new THREE.Group(); harborBoat.name='harborBoat';
 {
   const hullMat=new THREE.MeshStandardMaterial({ color:0x14586e, roughness:0.6, metalness:0.15 });
   const trimMat=new THREE.MeshStandardMaterial({ color:0xffc45e, roughness:0.5, emissive:0x2a1a00, emissiveIntensity:0.5 });
-  const deckMat=new THREE.MeshStandardMaterial({ color:0x4a3421, roughness:0.95 });
+  const boatWoodTex=wetWoodTexture(); boatWoodTex.repeat.set(2,2);
+  const deckMat=new THREE.MeshStandardMaterial({ map:boatWoodTex, bumpMap:boatWoodTex, bumpScale:0.5, color:0xb99a76, roughness:0.95 }); // v10 item4: prop wood grain
   const hull=new THREE.Mesh(new THREE.SphereGeometry(1,14,10), hullMat);
   hull.scale.set(0.62,0.42,2.3); hull.position.y=-0.05; harborBoat.add(hull);
   const trim=new THREE.Mesh(new THREE.BoxGeometry(1.06,0.07,4.15), trimMat);
   trim.position.y=0.24; harborBoat.add(trim);
   const deckB=new THREE.Mesh(new THREE.BoxGeometry(0.98,0.08,3.9), deckMat);
   deckB.position.y=0.30; harborBoat.add(deckB);
-  const cabin=new THREE.Mesh(new THREE.BoxGeometry(0.8,0.5,1.1), deckMat);
+  const cabinMat=new THREE.MeshStandardMaterial({ map:v10SidingTex(313,'#7d8a8c','#5d6a6e','#9aa8a6'), color:0xffffff, roughness:0.9 }); // v10 item1: cabin siding; v10-fix: white multiplier
+  const cabin=new THREE.Mesh(new THREE.BoxGeometry(0.8,0.5,1.1), cabinMat);
   cabin.position.set(0,0.58,0.5); harborBoat.add(cabin);
   const mast=new THREE.Mesh(new THREE.CylinderGeometry(0.05,0.07,4.4,6), deckMat);
   mast.position.set(0,2.4,-0.4); harborBoat.add(mast);
@@ -54234,7 +54284,7 @@ let beamPivot=null, lampMesh=null;
   lampMesh.position.y=12.6; lh.add(lampMesh);
   const lampGlow=new THREE.Sprite(new THREE.SpriteMaterial({ map:softDotTex, color:0xffd9a0,
     transparent:true, opacity:0.85, blending:THREE.AdditiveBlending, depthWrite:false }));
-  lampGlow.scale.setScalar(4.2); lampGlow.position.y=12.6; lh.add(lampGlow);
+  lampGlow.scale.setScalar(5.6); lampGlow.position.y=12.6; lh.add(lampGlow); // v10 item3: brighter lamp glow at source
   const roof=new THREE.Mesh(new THREE.ConeGeometry(1.35,1.5,10),
     new THREE.MeshStandardMaterial({ color:0x1d262f, roughness:0.9 }));
   roof.position.y=14.1; lh.add(roof);
@@ -54242,20 +54292,80 @@ let beamPivot=null, lampMesh=null;
   /* beam pivot sits exactly at the lamp's world position */
   beamPivot=new THREE.Group(); beamPivot.position.set(-1,13.7,62); beamPivot.name='harborBeamPivot';
   const beamGeo=new THREE.ConeGeometry(3.1,17,16,1,true); beamGeo.rotateZ(-Math.PI/2); beamGeo.translate(-8.5,0,0);
-  const beam=new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color:0xffdf9e, transparent:true,
-    opacity:0.13, blending:THREE.AdditiveBlending, depthWrite:false, side:THREE.DoubleSide, fog:false }));
-  beamPivot.add(beam); scene.add(beamPivot);
+  /* v10 item3: layered translucent beam volume, soft falloff along length + silhouette edges (custom shader, no hard cone edge) */
+  function v10BeamMat(gain){
+    return new THREE.ShaderMaterial({ uniforms:{ uGain:{value:gain} }, transparent:true, depthWrite:false,
+      blending:THREE.AdditiveBlending, side:THREE.DoubleSide, fog:false,
+      vertexShader:'varying float vT; varying vec3 vN; varying vec3 vV; void main(){ vT=clamp((position.x+17.0)/17.0,0.0,1.0); vec4 mv=modelViewMatrix*vec4(position,1.0); vN=normalize(normalMatrix*normal); vV=normalize(-mv.xyz); gl_Position=projectionMatrix*mv; }',
+      fragmentShader:'uniform float uGain; varying float vT; varying vec3 vN; varying vec3 vV; void main(){ float edge=pow(abs(dot(normalize(vN),normalize(vV))),1.4); float a=uGain*pow(vT,1.7)*(0.15+0.85*edge); gl_FragColor=vec4(vec3(1.0,0.87,0.62), a); }' });
+  }
+  [[1,1,1,0.16],[0.66,0.64,0.64,0.24],[0.40,0.36,0.36,0.34]].forEach(L=>{
+    const bm=new THREE.Mesh(beamGeo, v10BeamMat(L[3])); bm.scale.set(L[0],L[1],L[2]); bm.renderOrder=6; beamPivot.add(bm); });
+  /* v10 item3: light spill where the beam crosses the water (gradient plane swept by the pivot, just above the surface) */
+  const spillC=document.createElement('canvas'); spillC.width=256; spillC.height=64;
+  { const g=spillC.getContext('2d'); const lg=g.createLinearGradient(0,0,256,0);
+    lg.addColorStop(0,'rgba(255,225,160,0)'); lg.addColorStop(0.75,'rgba(255,225,160,0.55)'); lg.addColorStop(1,'rgba(255,240,200,0.9)');
+    g.fillStyle=lg; g.fillRect(0,0,256,64);
+    g.globalCompositeOperation='destination-in'; const vg=g.createLinearGradient(0,0,0,64);
+    vg.addColorStop(0,'rgba(0,0,0,0)'); vg.addColorStop(0.5,'rgba(0,0,0,1)'); vg.addColorStop(1,'rgba(0,0,0,0)');
+    g.fillStyle=vg; g.fillRect(0,0,256,64); }
+  const spillTex=new THREE.CanvasTexture(spillC);
+  const spill=new THREE.Mesh(new THREE.PlaneGeometry(36,8), new THREE.MeshBasicMaterial({ map:spillTex, transparent:true, opacity:0.5,
+    blending:THREE.AdditiveBlending, depthWrite:false, fog:false }));
+  spill.rotation.x=-Math.PI/2; spill.rotation.z=Math.PI; spill.position.set(-19,-13.35,0); spill.renderOrder=3; spill.name='harborBeamSpill';
+  beamPivot.add(spill);
+  scene.add(beamPivot);
 }
 
 /* ---------- cottages: dockside silhouettes, lit windows (glow family) ---------- */
+/* v10 item1: procedural building surfaces (seeded locally, canvas only) */
+function v10SidingTex(seed, base, dark, light){
+  const c=document.createElement('canvas'); c.width=c.height=256; const g=c.getContext('2d'), rnd=v8Rng(seed);
+  g.fillStyle=base; g.fillRect(0,0,256,256);
+  for(let row=0;row<8;row++){ const y=row*32, v=rnd();
+    g.fillStyle=v>0.5?light:dark; g.globalAlpha=0.16+rnd()*0.22; g.fillRect(0,y,256,32); g.globalAlpha=1;
+    for(let i=0;i<22;i++){ g.fillStyle=rnd()>0.5?'rgba(255,255,255,0.07)':'rgba(10,14,18,0.09)';
+      g.fillRect(rnd()*256, y+rnd()*28, 14+rnd()*60, 1.4); }
+    g.fillStyle='rgba(8,10,12,0.65)'; g.fillRect(0,y+29,256,3); /* board shadow line */
+    g.fillStyle='rgba(255,255,255,0.18)'; g.fillRect(0,y,256,2); /* top edge catch-light = trim contrast */ }
+  for(let i=0;i<500;i++){ g.fillStyle='rgba(20,24,22,'+(0.04+rnd()*0.08)+')'; g.fillRect(rnd()*256,rnd()*256,2,2); }
+  const t=new THREE.CanvasTexture(c); t.wrapS=t.wrapT=THREE.RepeatWrapping; t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=4; return t;
+}
+function v10PlasterTex(seed){
+  const c=document.createElement('canvas'); c.width=c.height=256; const g=c.getContext('2d'), rnd=v8Rng(seed);
+  g.fillStyle='#8fa0a4'; g.fillRect(0,0,256,256);
+  for(let i=0;i<260;i++){ g.fillStyle=rnd()>0.5?'rgba(255,250,238,0.13)':'rgba(52,66,70,0.13)';
+    g.beginPath(); g.ellipse(rnd()*256,rnd()*256,6+rnd()*26,4+rnd()*16,rnd()*3,0,Math.PI*2); g.fill(); }
+  for(let i=0;i<1400;i++){ const v=110+((rnd()*70)|0); g.fillStyle='rgba('+v+','+(v+6)+','+(v+2)+',0.25)'; g.fillRect(rnd()*256,rnd()*256,1.6,1.6); }
+  for(let i=0;i<10;i++){ g.strokeStyle='rgba(60,70,72,0.35)'; g.lineWidth=1; g.beginPath();
+    const x=rnd()*256,y=rnd()*256; g.moveTo(x,y); g.lineTo(x+rnd()*30-15,y+rnd()*30-15); g.stroke(); }
+  const t=new THREE.CanvasTexture(c); t.wrapS=t.wrapT=THREE.RepeatWrapping; t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=4; return t;
+}
+function v10RoofTex(){
+  const c=document.createElement('canvas'); c.width=c.height=256; const g=c.getContext('2d'), rnd=v8Rng(909);
+  g.fillStyle='#33404e'; g.fillRect(0,0,256,256); // v10-fix: lifted shingle values so roof reads at night
+  for(let row=0;row<8;row++){ const y=row*32, off=(row%2)*32;
+    for(let col=-1;col<5;col++){ const x=col*64+off, v=rnd();
+      g.fillStyle=v>0.6?'#4d5f72':(v>0.3?'#3d4d5f':'#2c3947'); g.fillRect(x+2,y+2,60,28);
+      g.fillStyle='rgba(210,225,240,0.14)'; g.fillRect(x+2,y+2,60,3);
+      g.fillStyle='rgba(0,0,0,0.5)'; g.fillRect(x+2,y+27,60,3); }
+    for(let i=0;i<16;i++){ g.fillStyle='rgba(160,180,200,'+(0.04+rnd()*0.07)+')'; g.fillRect(rnd()*256,y+rnd()*28,8+rnd()*20,2); } }
+  const t=new THREE.CanvasTexture(c); t.wrapS=t.wrapT=THREE.RepeatWrapping; t.repeat.set(2,1); t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=4; return t;
+}
 {
-  const plaster=new THREE.MeshStandardMaterial({ color:0x51626f, roughness:0.95 });
-  const roofMat=new THREE.MeshStandardMaterial({ color:0x2c3644, roughness:1, flatShading:true });
+  const sidingTexA=v10SidingTex(555,'#6a7f8d','#50626f','#869bab'); // v10-fix: lifted albedo values so siding reads at dusk
+  const plasterTexB=v10PlasterTex(777);
+  const plaster=new THREE.MeshStandardMaterial({ map:sidingTexA, bumpMap:sidingTexA, bumpScale:0.5, color:0xffffff, roughness:0.95 }); // v10 item1: siding + bump; v10-fix: white multiplier (was greying the tex)
+  const plasterB=new THREE.MeshStandardMaterial({ map:plasterTexB, bumpMap:plasterTexB, bumpScale:0.4, color:0xffffff, roughness:0.95 }); // v10 item1: plaster variant; v10-fix: white multiplier
+  const roofTex=v10RoofTex();
+  const roofMat=new THREE.MeshStandardMaterial({ map:roofTex, bumpMap:roofTex, bumpScale:0.7, color:0xffffff, roughness:1 }); // v10-fix: white multiplier
   const winMat=new THREE.MeshStandardMaterial({ color:0xffc46b, emissive:0xffb85e, emissiveIntensity:1.5, roughness:0.4 });
+  const trimMat=new THREE.MeshStandardMaterial({ color:0xd8cfbc, roughness:0.9 }); // v10 item1: window/door trim contrast
   dockGlowMats.push(winMat);
+  let cottageIdx=0;
   function cottage(x,z,ry){
-    const g=new THREE.Group();
-    const base=new THREE.Mesh(new THREE.BoxGeometry(5,3.2,4.4), plaster); base.position.y=1.6; g.add(base);
+    const g=new THREE.Group(); g.userData.wallMat=(cottageIdx++===1)?plasterB:plaster;
+    const base=new THREE.Mesh(new THREE.BoxGeometry(5,3.2,4.4), g.userData.wallMat||plaster); base.position.y=1.6; g.add(base);
     const skirt=new THREE.Mesh(new THREE.BoxGeometry(5.3,0.5,4.7),
       new THREE.MeshStandardMaterial({ color:0x39424e, roughness:1 })); skirt.position.y=0.25; g.add(skirt);
     const roof=new THREE.Mesh(new THREE.ConeGeometry(4.1,2.2,4), roofMat);
@@ -54267,6 +54377,9 @@ let beamPivot=null, lampMesh=null;
       new THREE.MeshStandardMaterial({ color:0x2e2013, roughness:1 }));
     door.position.set(-1.2,1.15,-2.24); g.add(door);
     [[0.9,-2.24],[1.9,-2.24],[-2.54,0.4]].forEach((w,wi)=>{
+      const frame=new THREE.Mesh(new THREE.BoxGeometry(1.02,1.12,0.06), trimMat);
+      if(wi<2) frame.position.set(w[0],1.85,w[1]-0.01); else { frame.position.set(w[0]-0.01,1.85,w[1]); frame.rotation.y=-Math.PI/2; }
+      g.add(frame);
       const win=new THREE.Mesh(new THREE.BoxGeometry(0.85,0.95,0.08), winMat);
       if(wi<2) win.position.set(w[0],1.85,w[1]); else { win.position.set(w[0],1.85,w[1]); win.rotation.y=-Math.PI/2; }
       g.add(win); });
@@ -54275,6 +54388,146 @@ let beamPivot=null, lampMesh=null;
   }
   cottage(9,62,-0.15);
   cottage(-13,65,0.2);
+}
+
+
+/* v10 item7: ProcTree recipe grower (ported from proctree-reference.html, deterministic seeds only).
+   Segments/tips from every tree are collected in world space and baked into a few global
+   InstancedMeshes (bark per species, leaf cards per species, canopy cores) to keep draw calls low. */
+const v10TreeSegs={ oak:[], pine:[], birch:[] }, v10TreeTips={ oak:[], birch:[], pine:[] };
+function v10Grow(r, segs, tips, start, dir, len, rad, depth, droop){
+  const end=start.clone().add(dir.clone().multiplyScalar(len));
+  const mid=start.clone().lerp(end,0.52);
+  mid.x+=(r()*0.12-0.06)*len; mid.z+=(r()*0.12-0.06)*len; mid.y+=(r()*0.04-0.01)*len;
+  segs.push([start,mid,rad]); segs.push([mid,end,rad*0.78]);
+  if(depth<=0||rad<0.03){ tips.push({pos:end.clone(),scale:1}); return; }
+  for(let b=0;b<2;b++){
+    const nd=dir.clone(); nd.x+=(r()*1.2-0.6); nd.z+=(r()*1.2-0.6); nd.y+=(r()*0.35-0.05)-droop; nd.normalize();
+    const from=start.clone().lerp(end,0.5+r()*0.45);
+    v10Grow(r, segs, tips, from, nd, len*(0.6+r()*0.18), rad*0.6, depth-1, droop);
+  }
+  if(depth<=2) tips.push({pos:end.clone(),scale:0.8});
+}
+function v10BarkTex(mode, seed){
+  const c=document.createElement('canvas'); c.width=c.height=512; const g=c.getContext('2d'), rnd=v8Rng(seed);
+  if(mode==='birch'){ g.fillStyle='#e9e4d6'; g.fillRect(0,0,512,512);
+    for(let i=0;i<40;i++){ g.fillStyle='rgba(190,182,164,0.20)'; g.fillRect(rnd()*512,0,4+rnd()*14,512); }
+    for(let i=0;i<210;i++){ g.fillStyle='rgba(43,40,34,'+(0.35+rnd()*0.45)+')'; g.fillRect(rnd()*512,rnd()*512,8+rnd()*26,1.6+rnd()*1.6); }
+  } else if(mode==='pine'){ g.fillStyle='#4e3423'; g.fillRect(0,0,512,512);
+    for(let row=0;row<9;row++) for(let col=0;col<6;col++){ const px=(col+(row%2?0.5:0))*85+rnd()*8-4, py=row*57+rnd()*6-3;
+      const gr=g.createLinearGradient(px,py,px,py+52); gr.addColorStop(0,'#8a5f40'); gr.addColorStop(1,'#5f3f27');
+      g.fillStyle=gr; g.fillRect(px,py,80,52); g.fillStyle='rgba(255,220,180,0.13)'; g.fillRect(px+4,py+3,72,3); }
+  } else { g.fillStyle='#6d4e34'; g.fillRect(0,0,512,512);
+    for(let i=0;i<1500;i++){ g.fillStyle=rnd()>0.5?'#7d5c3c':'#5d4028'; g.globalAlpha=0.25; g.fillRect(rnd()*512,rnd()*512,2+rnd()*4,2+rnd()*4); }
+    g.globalAlpha=1;
+    for(let x=6;x<512;x+=16+rnd()*14){ g.strokeStyle='rgba(38,24,12,0.9)'; g.lineWidth=5+rnd()*5; g.beginPath();
+      let px=x; g.moveTo(px,-10); for(let y=0;y<=512;y+=42){ px+=rnd()*10-5; g.lineTo(px,y); } g.stroke();
+      g.strokeStyle='rgba(146,110,72,0.55)'; g.lineWidth=2.5; g.beginPath(); px=x+7; g.moveTo(px,-10);
+      for(let y=0;y<=512;y+=42){ px+=rnd()*10-5; g.lineTo(px,y); } g.stroke(); } }
+  const t=new THREE.CanvasTexture(c); t.wrapS=t.wrapT=THREE.RepeatWrapping; t.repeat.set(2,2);
+  t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=4; return t;
+}
+function v10LeafTex(seed, palette, leafLen, leafWid, needles){
+  const c=document.createElement('canvas'); c.width=c.height=256; const g=c.getContext('2d'), rnd=v8Rng(seed);
+  if(needles){ for(let i=0;i<3000;i++){ g.strokeStyle=palette[(rnd()*palette.length)|0]; g.globalAlpha=0.55+rnd()*0.45; g.lineWidth=1.3;
+      const x=rnd()*256,y=rnd()*256,a=rnd()*Math.PI*2,l=7+rnd()*8;
+      g.beginPath(); g.moveTo(x,y); g.lineTo(x+Math.cos(a)*l,y+Math.sin(a)*l); g.stroke(); } g.globalAlpha=1; }
+  else for(let i=0;i<30;i++){ const x=34+rnd()*188, y=34+rnd()*188, a=rnd()*Math.PI*2, L=leafLen*(0.8+rnd()*0.45), W=leafWid*(0.8+rnd()*0.4);
+    g.save(); g.translate(x,y); g.rotate(a); g.fillStyle=palette[(rnd()*palette.length)|0];
+    g.beginPath(); g.moveTo(0,-L/2); g.quadraticCurveTo(W,L*0.05,0,L/2); g.quadraticCurveTo(-W,L*0.05,0,-L/2); g.fill();
+    g.strokeStyle='rgba(20,40,14,0.5)'; g.lineWidth=1.4; g.beginPath(); g.moveTo(0,-L/2+3); g.lineTo(0,L/2-3); g.stroke(); g.restore(); }
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace; t.anisotropy=4; return t;
+}
+function v10MakeTree(type, seed, x, z, h){
+  const r=mulberry(seed); const R=(a,b)=>a+r()*(b-a);
+  const gy=landHeightAt(x,z)-0.1; const base=new THREE.Vector3(x,gy,z);
+  const segs=v10TreeSegs[type], tips=v10TreeTips[type];
+  if(type==='pine'){
+    const trunkTop=base.clone(); trunkTop.y+=h*0.92;
+    let prev=base.clone();
+    for(let i=1;i<=4;i++){ const p=base.clone(); p.y=gy+h*0.23*i; p.x+=R(-0.05,0.05)*h*0.1; p.z+=R(-0.05,0.05)*h*0.1;
+      segs.push([prev,p,h*0.040*(1-i*0.14)]); prev=p; }
+    const layers=6;
+    for(let li=0;li<layers;li++){ const t=li/(layers-1), y0=gy+h*(0.38+t*0.48), bl=h*(0.34-t*0.17), nb=4;
+      for(let b=0;b<nb;b++){ const a=(b/nb)*Math.PI*2 + r()*0.7;
+        const from=new THREE.Vector3(x+R(-0.1,0.1), y0, z+R(-0.1,0.1));
+        const dir=new THREE.Vector3(Math.cos(a), -0.12-t*0.05, Math.sin(a)).normalize();
+        const end=from.clone().add(dir.clone().multiplyScalar(bl*(0.8+r()*0.35)));
+        const mid=from.clone().lerp(end,0.5); mid.y-=bl*0.08;
+        segs.push([from,mid,h*0.011]); segs.push([mid,end,h*0.007]);
+        tips.push({pos:end.clone(), scale:1.1-t*0.4}); } }
+    tips.push({pos:trunkTop, scale:0.9});
+  } else {
+    const thick = type==='oak' ? h*0.062 : h*0.034;
+    const droop = type==='oak' ? 0.04 : 0.10;
+    const trunkLen = h*(type==='oak'?0.4:0.5);
+    const root=new THREE.Vector3(x,gy,z);
+    const t1=root.clone(); t1.y+=trunkLen*0.55; t1.x+=R(-0.06,0.06)*h;
+    const t2=t1.clone(); t2.y+=trunkLen*0.45; t2.x+=R(-0.1,0.1)*h; t2.z+=R(-0.1,0.1)*h;
+    segs.push([root,t1,thick]); segs.push([t1,t2,thick*0.78]);
+    const dir=new THREE.Vector3(R(-0.08,0.08),1,R(-0.08,0.08)).normalize();
+    v10Grow(r, segs, tips, t2, dir, h*0.34, thick*0.7, 3, droop);
+  }
+}
+/* placement: shade oak near dock, broad oaks/birches by the houses, pines toward the mountains */
+v10MakeTree('oak', 101, -6, 58.5, 7.5);      // shade tree near the dock
+v10MakeTree('oak', 202, 16, 60, 9);          // broader tree by the houses
+v10MakeTree('oak', 303, -20, 66, 8.5);
+v10MakeTree('birch', 404, -17, 59, 9.5);
+v10MakeTree('birch', 505, 4, 71, 9);
+v10MakeTree('pine', 606, -27, 88, 11);       // pines toward the mountains
+v10MakeTree('pine', 707, -12, 97, 12);
+v10MakeTree('pine', 808, 5, 91, 10.5);
+v10MakeTree('pine', 909, 21, 99, 12);
+v10MakeTree('pine', 111, 33, 86, 11);
+v10MakeTree('pine', 222, -22, 78, 10);
+{
+  const branchGeo=new THREE.CylinderGeometry(0.62,1,1,5,1,true); // v10: open 5-sided limbs (tri budget)
+  const leafCardGeo=new THREE.PlaneGeometry(1,1);
+  const coreGeo=new THREE.IcosahedronGeometry(1,0); // v10: detail-0 cores (tri budget)
+  const dummy=new THREE.Object3D(); const down=new THREE.Vector3(0,-1,0);
+  const barkMats={ oak:new THREE.MeshStandardMaterial({map:v10BarkTex('oak',11), bumpMap:v10BarkTex('oak',11), bumpScale:0.5, roughness:1}),
+    pine:new THREE.MeshStandardMaterial({map:v10BarkTex('pine',22), bumpMap:v10BarkTex('pine',22), bumpScale:0.5, roughness:1}),
+    birch:new THREE.MeshStandardMaterial({map:v10BarkTex('birch',33), bumpMap:v10BarkTex('birch',33), bumpScale:0.15, roughness:0.85}) };
+  const leafMats={ oak:new THREE.MeshStandardMaterial({map:v10LeafTex(44,['#3c7028','#4c8a33','#5da244','#356324','#6cae4e'],52,19,false), alphaTest:0.3, side:THREE.DoubleSide, roughness:0.9, color:0xb9c8a8}),
+    birch:new THREE.MeshStandardMaterial({map:v10LeafTex(55,['#6fae3e','#82c254','#5da233','#93cc68'],36,16,false), alphaTest:0.3, side:THREE.DoubleSide, roughness:0.9, color:0xc4d2ae}),
+    pine:new THREE.MeshStandardMaterial({map:v10LeafTex(66,['#2c5c31','#38703d','#47864a','#55a05c'],0,0,true), alphaTest:0.25, side:THREE.DoubleSide, roughness:1, color:0xaec49c}) };
+  const coreMat=new THREE.MeshStandardMaterial({ color:0x2e5522, roughness:1 });
+  const v10TreesGroup=new THREE.Group(); v10TreesGroup.name='harborProcTrees'; scene.add(v10TreesGroup);
+  const allTips=[];
+  for(const type of ['oak','pine','birch']){
+    const segs=v10TreeSegs[type];
+    const inst=new THREE.InstancedMesh(branchGeo, barkMats[type], segs.length);
+    segs.forEach((sg,i)=>{ const a=sg[0], b=sg[1];
+      dummy.position.copy(a).lerp(b,0.5);
+      dummy.scale.set(sg[2], Math.max(0.01,a.distanceTo(b)), sg[2]);
+      dummy.quaternion.setFromUnitVectors(down, b.clone().sub(a).normalize());
+      dummy.updateMatrix(); inst.setMatrixAt(i,dummy.matrix); });
+    dummy.quaternion.identity();
+    v10TreesGroup.add(inst);
+    /* leaf cards + cores per tip (seeded per-species rng, no Math.random) */
+    const r=mulberry(type==='oak'?9001:(type==='birch'?9002:9003));
+    const cardsPerTip = type==='pine'?4:5;
+    const leafScaleBase = type==='oak'?1.9:(type==='birch'?1.45:1.5);
+    const tips=v10TreeTips[type];
+    const leafInst=new THREE.InstancedMesh(leafCardGeo, leafMats[type], tips.length*cardsPerTip);
+    let k=0;
+    tips.forEach(tp=>{ if(type!=='pine') allTips.push(tp);
+      const rr=leafScaleBase*0.9*tp.scale;
+      for(let c=0;c<cardsPerTip;c++){
+        dummy.position.set(tp.pos.x+(r()*2-1)*rr, tp.pos.y+(r()*1.3-0.55)*rr, tp.pos.z+(r()*2-1)*rr);
+        dummy.rotation.set(r()*Math.PI, r()*Math.PI, r()*Math.PI);
+        const sc=leafScaleBase*(0.85+r()*0.65)*tp.scale; dummy.scale.set(sc,sc,sc); dummy.updateMatrix();
+        leafInst.setMatrixAt(k++, dummy.matrix); } });
+    v10TreesGroup.add(leafInst);
+  }
+  const coreInst=new THREE.InstancedMesh(coreGeo, coreMat, allTips.length);
+  const r2=mulberry(7777);
+  allTips.forEach((tp,i)=>{ dummy.position.copy(tp.pos);
+    const cs=(tp.pos.y>0?1:1)*0.85*tp.scale; dummy.scale.set(cs,cs*0.8,cs);
+    dummy.rotation.set(r2()*3,r2()*3,r2()*3); dummy.updateMatrix(); coreInst.setMatrixAt(i,dummy.matrix); });
+  dummy.rotation.set(0,0,0); dummy.scale.set(1,1,1);
+  v10TreesGroup.add(coreInst);
 }
 
 /* ---------- harbor per-frame update (called from animate) ---------- */
@@ -54305,7 +54558,7 @@ function updateHarbor(t){
   /* lighthouse beam rotates about the lamp pivot (donor) */
   if(beamPivot) beamPivot.rotation.y=t*0.55;
   /* dock lantern flicker (donor formula) */
-  if(dockLight) dockLight.intensity=24*(0.86+0.10*Math.sin(t*7.3)+0.06*Math.sin(t*13.1));
+  if(dockLight) dockLight.intensity=38*(0.86+0.10*Math.sin(t*7.3)+0.06*Math.sin(t*13.1));
   dockGlowMats.forEach((m,i)=>{ m.emissiveIntensity=1.5+0.22*Math.sin(t*8.1+i*1.7)+0.10*Math.sin(t*17.3+1.2); });
   /* grass: travelling wind wave bend (donor grassBendAt) */
   if(grassMesh){
@@ -54452,11 +54705,12 @@ function makeFishTextures(si){
     }
     g.fillStyle='rgba(255,255,255,0.20)'; g.fillRect(0,H*0.40,W,H*0.05);
   }
-  if(si===4){ // v6 anthias: warm tail tint + bright magenta lateral sheen
+  if(si===4){ // v6 anthias: warm tail tint + bright magenta lateral sheen; v9: stronger pink-orange pop
     const tg=g.createLinearGradient(W*0.8,0,W,0);
-    tg.addColorStop(0,'rgba(255,170,60,0)'); tg.addColorStop(1,'rgba(255,170,60,0.55)');
+    tg.addColorStop(0,'rgba(255,150,70,0)'); tg.addColorStop(1,'rgba(255,140,60,0.85)');
     g.fillStyle=tg; g.fillRect(W*0.8,0,W*0.2,H);
-    g.fillStyle='rgba(255,210,250,0.35)'; g.fillRect(0,H*0.44,W,H*0.05);
+    g.fillStyle='rgba(255,160,170,0.55)'; g.fillRect(0,H*0.42,W,H*0.07);
+    eg.fillStyle='rgb(70,18,22)'; eg.fillRect(0,H*0.42,W,H*0.07);
   }
   // gill curve + mouth (head is at canvas left, u=0)
   g.strokeStyle='rgba(40,20,0,0.30)'; g.lineWidth=4;
@@ -54607,7 +54861,7 @@ function makeEyeGeo(){ // dark glossy eyes + white highlights, vertex-coloured
     { n:150, col:0x6bd5ff, center:new THREE.Vector3(-14,-52,10), R:24, speed:6.5, size:1.15, name:'blue-silver', em:0.5  },
     { n:130, col:0xc9b8ff, center:new THREE.Vector3(4,-94,-8),   R:22, speed:4.5, size:1.25, name:'abyss violet', em:1.6  },
     { n:42,  col:0xff8c3a, center:new THREE.Vector3(54,-23,28),  R:9,  speed:4.2, size:0.55, name:'clownfish',   em:0.3  },
-    { n:56,  col:0xe06bd5, center:new THREE.Vector3(-30,-46,-24), R:15, speed:5.5, size:0.6,  name:'anthias',     em:0.65 },
+    { n:56,  col:0xff6b81, center:new THREE.Vector3(-30,-46,-24), R:15, speed:5.5, size:0.6,  name:'anthias',     em:1.0 }, // v9: pink-orange pop
   ];
   window.__fishTotal = defs.reduce((s,d)=>s+d.n,0);
   defs.forEach((def,si)=>{
@@ -54717,9 +54971,27 @@ let plankGeo, plankMat, plankPoints;
     blending:THREE.AdditiveBlending, depthWrite:false });
   plankPoints=new THREE.Points(plankGeo, plankMat); plankPoints.frustumCulled=false; scene.add(plankPoints);
 }
+/* v9 item 8: lamp-beam dust — plankton brightens inside the sub's headlamp cone (same Points system) */
+const V9BeamU={ uBeamPos:{ value:new THREE.Vector3() }, uBeamDir:{ value:new THREE.Vector3(0,0,-1) } };
+const v9BeamTmp=new THREE.Vector3();
+plankMat.onBeforeCompile=(shader)=>{
+  shader.uniforms.uBeamPos=V9BeamU.uBeamPos; shader.uniforms.uBeamDir=V9BeamU.uBeamDir;
+  shader.vertexShader=shader.vertexShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 v9Wp;')
+    .replace('#include <project_vertex>', '#include <project_vertex>\nv9Wp = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
+  shader.fragmentShader=shader.fragmentShader
+    .replace('#include <common>', '#include <common>\nvarying vec3 v9Wp;\nuniform vec3 uBeamPos;\nuniform vec3 uBeamDir;')
+    .replace('#include <color_fragment>', `#include <color_fragment>
+      { vec3 v9to = v9Wp - uBeamPos; float v9d = length( v9to );
+        float v9cos = dot( v9to / max( v9d, 0.001 ), uBeamDir );
+        float v9in = smoothstep( 0.80, 0.94, v9cos ) * ( 1.0 - smoothstep( 18.0, 52.0, v9d ) );
+        diffuseColor.rgb *= ( 1.0 + v9in * 2.2 );
+        diffuseColor.a = min( 1.0, diffuseColor.a + v9in * 0.35 ); }`);
+};
+plankMat.customProgramCacheKey=()=> 'v9plank';
 let plankGlow=0;
 /* bioluminescent glow points, abyssal band only */
-let abyssGlowMat;
+let abyssGlowMat, v9AbyssPts;
 {
   const N=260, pp=new Float32Array(N*3);
   for(let i=0;i<N;i++){
@@ -54730,7 +55002,7 @@ let abyssGlowMat;
   g2.setAttribute('position', new THREE.BufferAttribute(pp,3));
   abyssGlowMat=new THREE.PointsMaterial({ color:0x5ff2ff, size:1.6, map:softDotTex, transparent:true, opacity:0.7,
     blending:THREE.AdditiveBlending, depthWrite:false });
-  const pts=new THREE.Points(g2, abyssGlowMat); pts.frustumCulled=false; scene.add(pts);
+  const pts=new THREE.Points(g2, abyssGlowMat); pts.frustumCulled=false; scene.add(pts); v9AbyssPts=pts; // v9: slow drift in updateV9Fx
 }
 
 /* ---------- bubbles ---------- */
@@ -54758,23 +55030,88 @@ const pearls=[];
     [26,-84,-14],[-30,-96,16],[8,-106,-32],[-4,-112,26],
     [54,-19,28],[70,-19,40],[62,-19,22],[-58,-55,-46],[-70,-55,-58],[-64,-55,-40],
   ];
-  const pearlGeo=new THREE.SphereGeometry(0.55,14,12);
+  const pearlGeo=new THREE.SphereGeometry(0.55,24,18);
+  // v9 pearl: shaded nacre sphere (no emissive), glow moved out to a shared aura sprite + ground pool
+  const pearlMat=new THREE.MeshPhysicalMaterial({ color:0xfff3e8, roughness:0.10, metalness:0.0,
+    clearcoat:1.0, clearcoatRoughness:0.12, iridescence:0.25, iridescenceIOR:1.28,
+    emissive:0xffe3ee, emissiveIntensity:0.18 });
+  v9PatchPearl(pearlMat);
+  const auraMat=new THREE.SpriteMaterial({ map:softDotTex, color:0xffc2e4, transparent:true, opacity:0.42,
+    blending:THREE.AdditiveBlending, depthWrite:false, fog:false }); // v10 D1: fog off so the halo survives at gameplay distance
+  const poolGeo=new THREE.CircleGeometry(1.7,20); poolGeo.rotateX(-Math.PI/2);
+  const poolMat=new THREE.MeshBasicMaterial({ map:softDotTex, color:0xffc9e8, transparent:true, opacity:0.22,
+    blending:THREE.AdditiveBlending, depthWrite:false });
   spots.forEach((s,i)=>{
     const g=new THREE.Group();
-    const core=new THREE.Mesh(pearlGeo, new THREE.MeshStandardMaterial({ color:0xfff2fb,
-      emissive:0xff9fe0, emissiveIntensity:1.4, roughness:0.25 }));
-    v8PatchPearl(core.material); // v8: fresnel iridescence (collection glow/pulse unchanged)
+    const core=new THREE.Mesh(pearlGeo, pearlMat);
     g.add(core);
-    const halo=new THREE.Mesh(new THREE.SphereGeometry(1.05,12,10),
-      new THREE.MeshBasicMaterial({ color:0xffbdf0, transparent:true, opacity:0.22,
-        blending:THREE.AdditiveBlending, depthWrite:false }));
-    g.add(halo);
+    const aura=new THREE.Sprite(auraMat); aura.scale.set(2.75,2.75,1); g.add(aura); // v10 D1: ~2.5x pearl diameter (1.1)
+    const pool=new THREE.Mesh(poolGeo, poolMat); pool.position.y=-2; g.add(pool);
     g.position.set(s[0], s[1], s[2]);
-    g.userData={ taken:false, phase:rand(0,6), baseY:s[1], idx:i };
+    g.userData={ taken:false, phase:rand(0,6), baseY:s[1], idx:i, aura, pool };
     scene.add(g); pearls.push(g);
   });
 }
 let pearlsGot=0;
+
+/* ---------- v9 fx: sub bubble trail + reef vent puffs (one Points system, per-point alpha) ---------- */
+const v9BubN=420;
+const v9BubPos=new Float32Array(v9BubN*3), v9BubAlpha=new Float32Array(v9BubN), v9BubSize=new Float32Array(v9BubN);
+const v9BubVel=new Float32Array(v9BubN*3), v9BubAge=new Float32Array(v9BubN), v9BubLife=new Float32Array(v9BubN), v9BubPh=new Float32Array(v9BubN);
+let v9BubCur=0, v9TrailAcc=0, v9BubGeo=null, v9BeamLight=null;
+const v9Vents=[{x:54,y:-21.4,z:26,next:3},{x:68,y:-21.4,z:40,next:7},{x:-60,y:-57.4,z:-47,next:5}];
+{
+  for(let i=0;i<v9BubN;i++){ v9BubPos[i*3+1]=-999; }
+  v9BubGeo=new THREE.BufferGeometry();
+  v9BubGeo.setAttribute('position', new THREE.BufferAttribute(v9BubPos,3));
+  v9BubGeo.setAttribute('aAlpha', new THREE.BufferAttribute(v9BubAlpha,1));
+  v9BubGeo.setAttribute('aSize', new THREE.BufferAttribute(v9BubSize,1));
+  const bubMat9=new THREE.ShaderMaterial({ uniforms:{ uMap:{ value:bubbleTex } },
+    vertexShader:`attribute float aAlpha; attribute float aSize; varying float vA;
+      void main(){ vA=aAlpha; vec4 mv=modelViewMatrix*vec4(position,1.0);
+        gl_PointSize = aSize * ( 280.0 / max( 1.0, -mv.z ) ); gl_Position=projectionMatrix*mv; }`,
+    fragmentShader:`uniform sampler2D uMap; varying float vA;
+      void main(){ vec4 t=texture2D( uMap, gl_PointCoord ); gl_FragColor=vec4( vec3( 0.82, 0.94, 1.0 ), t.a * vA ); if( gl_FragColor.a < 0.003 ) discard; }`,
+    transparent:true, depthWrite:false });
+  const pts9=new THREE.Points(v9BubGeo, bubMat9); pts9.frustumCulled=false; scene.add(pts9);
+}
+function v9SpawnBubble(x,y,z,vy,life,size){
+  const i=v9BubCur; v9BubCur=(v9BubCur+1)%v9BubN;
+  v9BubPos[i*3]=x; v9BubPos[i*3+1]=y; v9BubPos[i*3+2]=z;
+  v9BubVel[i*3]=rand(-0.25,0.25); v9BubVel[i*3+1]=vy; v9BubVel[i*3+2]=rand(-0.25,0.25);
+  v9BubAge[i]=0; v9BubLife[i]=life; v9BubSize[i]=size; v9BubPh[i]=rand(0,6.28);
+}
+function updateV9Fx(dt){
+  if(playerState.vel.lengthSq()>1){ v9TrailAcc+=dt*9; // sub trail: small streams behind the prop while moving
+    while(v9TrailAcc>1){ v9TrailAcc-=1;
+      const bx=Math.sin(playerState.yaw)*1.7, bz=Math.cos(playerState.yaw)*1.7;
+      v9SpawnBubble(player.position.x+bx+rand(-0.3,0.3), player.position.y-0.35+rand(-0.15,0.15), player.position.z+bz+rand(-0.3,0.3), rand(1.5,2.4), rand(4,6), rand(0.35,0.65)); } }
+  v9Vents.forEach(v=>{ // reef vents puff periodically (Math.random timers only)
+    if(elapsed>v.next){ v.next=elapsed+rand(5,10);
+      for(let k=0;k<14;k++) v9SpawnBubble(v.x+rand(-0.8,0.8), v.y+rand(-0.2,0.4), v.z+rand(-0.8,0.8), rand(2.0,3.4), rand(6,11), rand(0.4,0.8)); } });
+  for(let i=0;i<v9BubN;i++){
+    if(v9BubLife[i]<=0){ v9BubAlpha[i]=0; continue; }
+    v9BubAge[i]+=dt;
+    const t=v9BubAge[i]/v9BubLife[i];
+    if(t>=1){ v9BubLife[i]=0; v9BubAlpha[i]=0; v9BubPos[i*3+1]=-999; continue; }
+    v9BubPos[i*3]  += ( v9BubVel[i*3]  + Math.sin(elapsed*4.5+v9BubPh[i])*0.55 ) * dt; // wobble while rising
+    v9BubPos[i*3+1]+= v9BubVel[i*3+1] * dt;
+    v9BubPos[i*3+2]+= ( v9BubVel[i*3+2] + Math.cos(elapsed*3.8+v9BubPh[i])*0.55 ) * dt;
+    let a=Math.min(t/0.12,1)*Math.min((1-t)/0.3,1)*0.75;
+    a*=clamp((-2.0-v9BubPos[i*3+1])/5,0,1); // fade before the surface
+    v9BubAlpha[i]=a;
+  }
+  v9BubGeo.attributes.position.needsUpdate=true;
+  v9BubGeo.attributes.aAlpha.needsUpdate=true;
+  v9BubGeo.attributes.aSize.needsUpdate=true;
+  if(!v9BeamLight) v9BeamLight=player.children.find(o=>o.isSpotLight)||null; // item 8 beam uniforms
+  if(v9BeamLight){ v9BeamLight.getWorldPosition(V9BeamU.uBeamPos.value); v9BeamLight.target.getWorldPosition(v9BeamTmp);
+    V9BeamU.uBeamDir.value.subVectors(v9BeamTmp, V9BeamU.uBeamPos.value).normalize(); }
+  if(v9BioMat){ const dep=-player.position.y; const f=clamp((dep-28)/14,0,1)*(1-clamp((dep-78)/16,0,1)); // Twilight band only
+    v9BioMat.opacity=0.55*f*(0.8+0.2*Math.sin(elapsed*1.7)); }
+  if(v9AbyssPts) v9AbyssPts.rotation.y=elapsed*0.004; // Deep sparks drift (sparse, faint)
+  if(v9WreckMats.length){ v9WreckGlow=Math.max(0, v9WreckGlow-dt*0.35); v9WreckMats.forEach(m=>m.emissiveIntensity=v9WreckGlow*0.38); }
+}
 
 
 /* ============================================================
@@ -54785,6 +55122,7 @@ let pearlsGot=0;
    orbit schools that scatter on approach and regroup. NO fan corals.
    ============================================================ */
 const reefKelps=[], reefAnems=[], reefSchools=[], reefRayMats=[];
+const v10ReefPlaced=[]; // v10 item6: {g,x,z,r} for de-overlap audit
 let reefBubbles=null, reefTurtle=null, wallGlowMat=null;
 let gardensFound=false, wallFound=false;
 const GARDENS_C=new THREE.Vector3(62,-22,34), WALL_C=new THREE.Vector3(-64,-58,-52);
@@ -54804,7 +55142,7 @@ function seamount(cx,cz,topR,botR,h,topY,rockCol,sandBase,sandDots){
   const rock=new THREE.Mesh(new THREE.CylinderGeometry(topR,botR,h,26,1), rockMat);
   rock.position.set(cx, topY-h/2, cz); scene.add(rock);
   const sandMat=new THREE.MeshStandardMaterial({ map:speckleTex(sandBase,sandDots), roughness:1 });
-  v7PatchFloor(sandMat, 0.6, 1.25); // v7: caustic hero surface in the Gardens
+  v7PatchFloor(sandMat, 0.6, 1.25, 0.8); // v7: caustic hero surface in the Gardens; v9: + near ripple
   const sand=new THREE.Mesh(new THREE.CircleGeometry(topR-0.4, 26), sandMat);
   sand.rotation.x=-Math.PI/2; sand.position.set(cx, topY+0.1, cz); scene.add(sand);
 }
@@ -54824,11 +55162,13 @@ function reefStag(x,y,z,col,s){
   const g=new THREE.Group();
   const cJit=new THREE.Color(col).offsetHSL(rand(-0.03,0.03), rand(-0.06,0.06), rand(-0.05,0.05)); // v7 jitter
   const mat=new THREE.MeshStandardMaterial({ color:cJit, roughness:rand(0.5,0.8), emissive:cJit, emissiveIntensity:0.16, bumpMap:v7BumpTex, bumpScale:0.25 });
+  v7PatchFloor(mat, 0.35, 0.5); // v9: caustics on reef staghorn (shared program, depth-faded)
   reefBranch(g,new THREE.Vector3(0,0,0),new THREE.Vector3(0.08,1,0.05),1.4,0.30,mat,2);
   reefBranch(g,new THREE.Vector3(0.45,0,0.25),new THREE.Vector3(0.45,1,-0.2),1.0,0.22,mat,2);
   reefBranch(g,new THREE.Vector3(-0.45,0,-0.2),new THREE.Vector3(-0.5,1,0.15),0.9,0.20,mat,1);
   reefBranch(g,new THREE.Vector3(0.1,0,0.5),new THREE.Vector3(0.1,1,0.55),0.75,0.16,mat,1);
   g.position.set(x,y,z); g.scale.setScalar(s); g.rotation.y=rand(0,3); scene.add(g);
+  v10ReefPlaced.push({ g, x, z, r:2.3*s });
 }
 function reefBrain(x,y,z,s){
   const geo=new THREE.IcosahedronGeometry(1.5,2);
@@ -54843,17 +55183,22 @@ function reefBrain(x,y,z,s){
   }
   geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(cols),3));
   geo.scale(1.15,0.66,1.0); geo.computeBoundingBox(); geo.translate(0,-geo.boundingBox.min.y,0); geo.computeVertexNormals();
-  const m=new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors:true, map:v8BrainMapTex, color:new THREE.Color().setHSL(rand(0.07,0.11), rand(0.05,0.2), rand(0.88,1.0)), roughness:0.95, flatShading:true, emissive:0xEFA00C, emissiveIntensity:0.05, bumpMap:v8BrainBumpTex, bumpScale:0.55 })); // v7+v8: voronoi groove pattern extends the bump work
+  const brainMat=new THREE.MeshStandardMaterial({ vertexColors:true, map:v8BrainMapTex, color:new THREE.Color().setHSL(rand(0.07,0.11), rand(0.05,0.2), rand(0.88,1.0)), roughness:0.95, flatShading:true, emissive:0xEFA00C, emissiveIntensity:0.05, bumpMap:v8BrainBumpTex, bumpScale:0.55 });
+  v7PatchFloor(brainMat, 0.3, 0.45); // v9: caustics on brain coral
+  const m=new THREE.Mesh(geo, brainMat); // v7+v8: voronoi groove pattern extends the bump work
   const g=new THREE.Group(); g.add(m); g.position.set(x,y,z); g.scale.setScalar(s); g.rotation.y=rand(0,3); scene.add(g);
+  v10ReefPlaced.push({ g, x, z, r:1.8*s });
 }
 function reefTable(x,y,z,col,s){
   const g=new THREE.Group();
   const cJit=new THREE.Color(col).offsetHSL(rand(-0.025,0.025), rand(-0.06,0.06), rand(-0.05,0.05)); // v7 jitter
   const mat=new THREE.MeshStandardMaterial({ color:cJit, roughness:rand(0.55,0.85), emissive:cJit, emissiveIntensity:0.12, bumpMap:v7BumpTex, bumpScale:0.25 });
+  v7PatchFloor(mat, 0.35, 0.5); // v9: caustics on table coral
   const stalk=new THREE.Mesh(new THREE.CylinderGeometry(0.22,0.4,0.9,7), mat); stalk.position.y=0.45; g.add(stalk);
   const top=new THREE.Mesh(new THREE.CylinderGeometry(1.5,1.1,0.28,9), mat); top.position.y=1.0; g.add(top);
   const rim=new THREE.Mesh(new THREE.TorusGeometry(1.42,0.09,6,18), mat); rim.rotation.x=Math.PI/2; rim.position.y=1.12; g.add(rim);
   g.position.set(x,y,z); g.scale.setScalar(s); g.rotation.y=rand(0,3); scene.add(g);
+  v10ReefPlaced.push({ g, x, z, r:1.7*s });
 }
 function reefAnem(x,y,z,baseCol,tipCol,glow,s){
   const g=new THREE.Group();
@@ -54872,7 +55217,8 @@ function reefAnem(x,y,z,baseCol,tipCol,glow,s){
     g.add(tip); tips.push(tip);
   }
   g.position.set(x,y,z); g.scale.setScalar(s||1); scene.add(g);
-  reefAnems.push({ tips, phase:rand(0,6) });
+  v10ReefPlaced.push({ g, x, z, r:0.65*(s||1) });
+  reefAnems.push({ tips, phase:rand(0,6), g }); // v9: g kept so the clownfish school can host at a Gardens anemone
 }
 const reefKelpMatA=new THREE.MeshStandardMaterial({ color:0x2e9e5b, roughness:0.8, side:THREE.DoubleSide, emissive:0x0d3a20, emissiveIntensity:0.35 });
 const reefKelpMatB=new THREE.MeshStandardMaterial({ color:0x46c273, roughness:0.8, side:THREE.DoubleSide, emissive:0x123f22, emissiveIntensity:0.3 });
@@ -54902,6 +55248,7 @@ function reefShell(x,y,z,rot,s){
   const g=new THREE.Group();
   g.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color:0xF3E9D2, roughness:0.8, side:THREE.DoubleSide })));
   g.position.set(x,y+0.02,z); g.rotation.y=rot; g.scale.setScalar(s); scene.add(g);
+  v10ReefPlaced.push({ g, x, z, r:1.0*s });
 }
 function reefStar(x,y,z,rot,s,col){
   const shape=new THREE.Shape();
@@ -54916,16 +55263,19 @@ function reefStar(x,y,z,rot,s,col){
   const g=new THREE.Group();
   g.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color:col, roughness:0.85, emissive:col, emissiveIntensity:0.08 })));
   g.position.set(x,y+0.02,z); g.rotation.y=rot; g.scale.setScalar(s); scene.add(g);
+  v10ReefPlaced.push({ g, x, z, r:1.2*s });
 }
 function reefSponge(x,y,z,col,s){
   const g=new THREE.Group();
   const cJit=new THREE.Color(col).offsetHSL(rand(-0.03,0.03), rand(-0.06,0.06), rand(-0.05,0.05)); // v7 jitter
   const mat=new THREE.MeshStandardMaterial({ color:cJit, map:v8SpongeMapTex, roughness:rand(0.7,0.95), side:THREE.DoubleSide, emissive:cJit, emissiveIntensity:0.08, bumpMap:v8SpongeBumpTex, bumpScale:0.5 }); // v8: pore speckle over the v7 bump approach
+  v7PatchFloor(mat, 0.3, 0.45); // v9: caustics on sponges (depth-faded to nothing at the Wall)
   const tube=new THREE.Mesh(new THREE.CylinderGeometry(0.42,0.55,1.7,9,1,true), mat); tube.position.y=0.85; g.add(tube);
   const rim=new THREE.Mesh(new THREE.TorusGeometry(0.42,0.07,6,14), mat); rim.rotation.x=Math.PI/2; rim.position.y=1.7; g.add(rim);
   const tube2=new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.4,1.1,8,1,true), mat);
   tube2.position.set(0.55,0.55,0.2); tube2.rotation.z=-0.15; g.add(tube2);
   g.position.set(x,y,z); g.scale.setScalar(s); g.rotation.y=rand(0,3); scene.add(g);
+  v10ReefPlaced.push({ g, x, z, r:1.0*s });
 }
 function reefRay(x,yCentre,z,r,h,op,tilt){
   const geo=new THREE.CylinderGeometry(r*0.45, r, h, 12, 8, true); // open-ended: no caps, no seabed discs
@@ -55022,6 +55372,91 @@ seamount(-64,-52, 18,34,62,-58, 0x3d4450, '#7d7261', [['#5d5344',240,2.0],['#9a8
   makeReefSchool(-64,-52,-52, 13, 50, 1, 0.26, 1.1);
 }
 
+/* v10 item6: reef de-overlap pass (positions only; instance/object counts unchanged, no RNG calls) */
+const v10Clip={ before:0, after:0, moved:0 };
+{
+  const nearCentre=(e)=>{ const dG=Math.hypot(e.g.position.x-62, e.g.position.z-34), dW=Math.hypot(e.g.position.x+64, e.g.position.z+52);
+    return dG<32 ? 'G' : (dW<32 ? 'W' : null); };
+  const countOverlaps=()=>{ let n=0;
+    for(let i=0;i<v10ReefPlaced.length;i++) for(let j=i+1;j<v10ReefPlaced.length;j++){
+      const a=v10ReefPlaced[i], b=v10ReefPlaced[j], ca=nearCentre(a);
+      if(!ca || ca!==nearCentre(b)) continue;
+      const d=Math.hypot(a.g.position.x-b.g.position.x, a.g.position.z-b.g.position.z);
+      if(d < (a.r+b.r)*0.85) n++; }
+    return n; };
+  v10Clip.before=countOverlaps();
+  for(let iter=0;iter<12;iter++){
+    for(let i=0;i<v10ReefPlaced.length;i++) for(let j=i+1;j<v10ReefPlaced.length;j++){
+      const a=v10ReefPlaced[i], b=v10ReefPlaced[j], ca=nearCentre(a);
+      if(!ca || ca!==nearCentre(b)) continue;
+      let dx=b.g.position.x-a.g.position.x, dz=b.g.position.z-a.g.position.z;
+      const want=(a.r+b.r)*0.95; let d=Math.hypot(dx,dz);
+      if(d>=want) continue;
+      if(d<0.001){ dx=1; dz=0.3; d=Math.hypot(dx,dz); }
+      const push=(want-d);
+      b.g.position.x+=dx/d*push; b.g.position.z+=dz/d*push;
+      if(iter===0) v10Clip.moved++;
+    }
+  }
+  v10Clip.after=countOverlaps();
+}
+window.__v10Clip=v10Clip;
+
+/* ---------- v9 item 6: Twilight bioluminescence (one Points system at anemone tips + Wall polyps) ---------- */
+let v9BioMat=null;
+{
+  scene.updateMatrixWorld(true);
+  const pts=[], cols=[], cTmp=new THREE.Color();
+  const pal=[0x7dffd4,0xb18cff,0xff9fe0,0x5ff2ff];
+  const pushPt=(x,y,z)=>{ pts.push(x,y,z); cTmp.setHex(pal[Math.floor(Math.random()*pal.length)]); cols.push(cTmp.r,cTmp.g,cTmp.b); };
+  const _bp=new THREE.Vector3();
+  anemones.forEach(a=>a.userData.tips.forEach(t=>{ t.getWorldPosition(_bp); pushPt(_bp.x,_bp.y+0.4,_bp.z); }));
+  reefAnems.forEach(a=>a.tips.forEach(t=>{ t.getWorldPosition(_bp); pushPt(_bp.x,_bp.y+0.45,_bp.z); }));
+  for(let i=0;i<70;i++){ const aa=rand(0,Math.PI*2), rr=rand(3,19); pushPt(-64+Math.cos(aa)*rr, rand(-57.5,-50), -52+Math.sin(aa)*rr); }
+  const g=new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pts),3));
+  g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(cols),3));
+  v9BioMat=new THREE.PointsMaterial({ color:0xffffff, size:1.15, map:softDotTex, transparent:true, opacity:0,
+    vertexColors:true, blending:THREE.AdditiveBlending, depthWrite:false });
+  const pp9=new THREE.Points(g, v9BioMat); pp9.frustumCulled=false; scene.add(pp9);
+}
+
+/* ---------- v9 item 7: sand micro-detail scatter (Gardens sand + home shallows floor; instanced, tiny) ---------- */
+{
+  const shells=[], pebbles=[], stars=[];
+  for(let i=0;i<80;i++){ const a=rand(0,Math.PI*2), r=Math.sqrt(Math.random())*21; shells.push([62+Math.cos(a)*r,-21.82,34+Math.sin(a)*r]); }
+  for(let i=0;i<140;i++){ const a=rand(0,Math.PI*2), r=Math.sqrt(Math.random())*22; pebbles.push([62+Math.cos(a)*r,-21.88,34+Math.sin(a)*r]); }
+  for(let i=0;i<8;i++){ const a=rand(0,Math.PI*2), r=rand(4,20); stars.push([62+Math.cos(a)*r,-21.8,34+Math.sin(a)*r]); }
+  for(let i=0;i<50;i++){ const a=rand(0,Math.PI*2), r=Math.sqrt(Math.random())*42, x=Math.cos(a)*r, z=Math.sin(a)*r; shells.push([x,floorHeight(x,z)+0.16,z]); }
+  for(let i=0;i<90;i++){ const a=rand(0,Math.PI*2), r=Math.sqrt(Math.random())*44, x=Math.cos(a)*r, z=Math.sin(a)*r; pebbles.push([x,floorHeight(x,z)+0.1,z]); }
+  for(let i=0;i<4;i++){ const a=rand(0,Math.PI*2), r=rand(8,36), x=Math.cos(a)*r, z=Math.sin(a)*r; stars.push([x,floorHeight(x,z)+0.14,z]); }
+  const _m4=new THREE.Matrix4(), _q4=new THREE.Quaternion(), _e4=new THREE.Euler(), _v4=new THREE.Vector3(), _s4=new THREE.Vector3(), _c4=new THREE.Color();
+  function scatterIM(geo, mat, list, palHex, sMin, sMax, ySquash){
+    const im=new THREE.InstancedMesh(geo, mat, list.length);
+    list.forEach((p,i)=>{
+      const s=rand(sMin,sMax);
+      _q4.setFromEuler(_e4.set(0,rand(0,Math.PI*2),0));
+      _m4.compose(_v4.set(p[0],p[1],p[2]), _q4, _s4.set(s, s*(ySquash||1), s));
+      im.setMatrixAt(i,_m4);
+      _c4.setHex(palHex[Math.floor(Math.random()*palHex.length)]).offsetHSL(0,0,rand(-0.05,0.05));
+      im.setColorAt(i,_c4);
+    });
+    if(im.instanceColor) im.instanceColor.needsUpdate=true;
+    scene.add(im); return im;
+  }
+  scatterIM(new THREE.SphereGeometry(0.17,7,5,0,Math.PI*2,0,Math.PI/2),
+    new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.75 }), shells, [0xf3e9d2,0xeec9b8,0xd9c9a8,0xf7f1e3], 0.8, 1.7, 0.55);
+  scatterIM(new THREE.IcosahedronGeometry(0.14,0),
+    new THREE.MeshStandardMaterial({ color:0xffffff, roughness:1, flatShading:true }), pebbles, [0x8a7f6d,0x6d6a63,0x9c8f78,0x7a7468], 0.7, 1.9, 0.6);
+  const starShape=new THREE.Shape();
+  for(let i=0;i<10;i++){ const rr2=(i%2===0)?1.1:0.46, aa2=(i/10)*Math.PI*2-Math.PI/2;
+    if(i===0) starShape.moveTo(Math.cos(aa2)*rr2, Math.sin(aa2)*rr2); else starShape.lineTo(Math.cos(aa2)*rr2, Math.sin(aa2)*rr2); }
+  starShape.closePath();
+  const starGeo=new THREE.ExtrudeGeometry(starShape,{ depth:0.12, bevelEnabled:true, bevelThickness:0.04, bevelSize:0.06, bevelSegments:1 });
+  starGeo.rotateX(-Math.PI/2); starGeo.computeBoundingBox(); starGeo.translate(0,-starGeo.boundingBox.min.y,0);
+  scatterIM(starGeo, new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.85 }), stars, [0xefa00c,0xf2604c,0xff9f45], 0.35, 0.55, 1);
+}
+
 const _rp=new THREE.Vector3(), _rt=new THREE.Vector3();
 function updateReefs(dt){
   if(!gardensFound && player.position.distanceTo(GARDENS_C)<30){
@@ -55084,8 +55519,26 @@ const player=new THREE.Group();
 const playerState={ vel:new THREE.Vector3(), yaw:Math.PI, pitch:0, bounceGlow:0 };
 {
   const hullMat=new THREE.MeshStandardMaterial({ color:0xffc45e, map:v8HullMapTex, roughnessMap:v8HullRoughTex, bumpMap:v8HullBumpTex, bumpScale:0.25, roughness:0.95, metalness:0.38, emissive:0x1a0f00, emissiveIntensity:0.6 }); // v8: shared panel/brushed/rivet texture set
+  v7PatchFloor(hullMat, 0.0, 0.45); // v9: caustic dapple on the hull in the shallows (world-space, depth-faded)
   const hull=new THREE.Mesh(new THREE.SphereGeometry(0.85,18,14), hullMat);
   hull.scale.set(1,0.9,1.35); player.add(hull);
+  /* v10 item5: real instanced rivets along the hull panel seams (visible in close-up, specular contrast vs hull) */
+  {
+    const rivetGeo=new THREE.CylinderGeometry(0.038,0.042,0.028,6);
+    const rivetMat=new THREE.MeshStandardMaterial({ color:0xd8b878, roughness:0.22, metalness:0.92 });
+    const rivetPts=[];
+    const ell=(theta,phi)=>{ // point on the scaled hull (x=0.85 sinPhi cosTheta, y=0.765 sinPhi sinTheta, z=1.1475 cosPhi)
+      const sp=Math.sin(phi);
+      return new THREE.Vector3(0.85*sp*Math.cos(theta), 0.765*sp*Math.sin(theta), 1.1475*Math.cos(phi)); };
+    for(const phi of [0.7,1.35,2.0,2.75]) for(let i=0;i<20;i++) rivetPts.push(ell(i/20*Math.PI*2, phi)); // ring seams
+    for(const th of [0.6,2.2,3.8,5.4]) for(let i=0;i<10;i++) rivetPts.push(ell(th, 0.35+i*0.27));           // longitudinal seams
+    const rivets=new THREE.InstancedMesh(rivetGeo, rivetMat, rivetPts.length);
+    const rd=new THREE.Object3D(); const upY=new THREE.Vector3(0,1,0);
+    rivetPts.forEach((pt,i)=>{ const n=new THREE.Vector3(pt.x/(0.85*0.85), pt.y/(0.765*0.765), pt.z/(1.1475*1.1475)).normalize();
+      rd.position.copy(pt).add(n.clone().multiplyScalar(0.004));
+      rd.quaternion.setFromUnitVectors(upY, n); rd.updateMatrix(); rivets.setMatrixAt(i, rd.matrix); });
+    rivets.name='subRivets'; player.add(rivets);
+  }
   const dome=new THREE.Mesh(new THREE.SphereGeometry(0.5,14,10,0,Math.PI*2,0,Math.PI/2),
     new THREE.MeshStandardMaterial({ color:0xbfeaff, roughness:0.06, metalness:0.1, transparent:true, opacity:0.38 }));
   dome.position.set(0,0.32,-0.3); dome.rotation.x=-0.5; player.add(dome);
@@ -55226,8 +55679,8 @@ const v6ChunkSchools=[];
 const _vm=new THREE.Matrix4(), _vq=new THREE.Quaternion(), _ve=new THREE.Euler(),
       _vs=new THREE.Vector3(), _vv=new THREE.Vector3();
 const V6_SPECIES=['amber','blue-silver','abyss violet','clownfish','anthias'];
-const V6_SPECIES_COL=[0xffc46b,0x6bd5ff,0xc9b8ff,0xff8c3a,0xe06bd5];
-const V6_SPECIES_EM=[0.18,0.5,1.6,0.3,0.65];
+const V6_SPECIES_COL=[0xffc46b,0x6bd5ff,0xc9b8ff,0xff8c3a,0xff6b81];
+const V6_SPECIES_EM=[0.18,0.5,1.6,0.3,1.0]; // v9: anthias pink-orange pop (chunk schools too)
 const V6_SPECIES_SPEED=[5.5,6.5,4.5,4.2,5.5];
 const V6_SPECIES_SIZE=[1.0,1.15,1.25,0.55,0.6];
 
@@ -55285,7 +55738,7 @@ v8PatchKelp(v6GrassMat); v8PatchKelp(v6KelpMat); // v8: chunk grass/kelp base-to
 const v6BitsMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.85, flatShading:true });
 const v6AnemMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.7, emissive:0x33102a, emissiveIntensity:0.4 });
 const v6RockMat=new THREE.MeshStandardMaterial({ color:0x5d6066, roughness:0.95, flatShading:true });
-v7PatchFloor(v6RockMat, 0.55, 0.6); v6RockMat.bumpMap=v7BumpTex; v6RockMat.bumpScale=0.4; v6BitsMat.bumpMap=v7BumpTex; v6BitsMat.bumpScale=0.3; // v7
+v7PatchFloor(v6RockMat, 0.55, 0.6); v6RockMat.bumpMap=v7BumpTex; v6RockMat.bumpScale=0.4; v6BitsMat.bumpMap=v7BumpTex; v6BitsMat.bumpScale=0.3; v7PatchFloor(v6BitsMat, 0.4, 0.5); // v7; v9: caustics on chunk coral bits
 const V6_CORAL_COLS=[0xff7e5f,0xffb26b,0xe86fd0,0x8fd0ff,0xffe066,0x7fe0b2];
 const V6_ANEM_COLS=[0xff9fd8,0xc9a0ff,0x8ff2ff,0xffb3a0];
 
@@ -55340,12 +55793,13 @@ function v6BuildIM(geo, mat, list){
   return im;
 }
 
-function v6MakeChunkSchool(rng, ccx, ccz, grp){
+function v6MakeChunkSchool(rng, ccx, ccz, grp, hostPos){
   const R=(a,b)=>a+rng()*(b-a);
   const si=Math.floor(rng()*5), kit=v6GetSpeciesKit(si);
   const n=12+Math.floor(rng()*9);
   const center=new THREE.Vector3(ccx+R(-14,14), -(14+rng()*52), ccz+R(-14,14));
   center.y=Math.max(center.y, floorHeight(center.x,center.z)+9);
+  if(si===3 && hostPos) center.set(hostPos.x, hostPos.y+1.2, hostPos.z); // v9: clownfish host at a chunk anemone (no seeded-RNG change)
   const body=new THREE.InstancedMesh(v6FishGeo, kit.mat, n);
   body.instanceMatrix.setUsage(THREE.DynamicDrawUsage); body.frustumCulled=false; grp.add(body);
   const tail=new THREE.InstancedMesh(v6TailGeo, kit.finMat, n);
@@ -55447,7 +55901,7 @@ function v6GenChunk(cx,cz){
   ims.forEach(im=>{ if(im) grp.add(im); });
 
   let school=null;
-  if(rng()<0.25) school=v6MakeChunkSchool(rng, ccx, ccz, grp);
+  if(rng()<0.25) school=v6MakeChunkSchool(rng, ccx, ccz, grp, anem.length?anem[0]:null); // v9: pass chunk anemone host (reads existing values, no RNG change)
 
   v6Chunks.set(key,{ cx, cz, empty:false, group:grp, school,
                      plants:grass.length+kelp.length });
@@ -55532,7 +55986,8 @@ function v6UpdateChunkSchool(cs, dt){
   if(player.position.distanceTo(cs.center)>130) return; // frozen off-screen in fog
   cs.attT-=dt;
   if(cs.attT<=0){ cs.attT=rand(5,10);
-    cs.attractor.set(cs.center.x+rand(-10,10), cs.center.y+rand(-3,3), cs.center.z+rand(-10,10)); }
+    const vw=cs.species==='clownfish'?3:10; // v9: hosted clownfish wander only around their anemone
+    cs.attractor.set(cs.center.x+rand(-vw,vw), cs.center.y+rand(-3,3), cs.center.z+rand(-vw,vw)); }
   cs.fish.forEach((f,i)=>{
     if(sonar.active && f.lastPing!==sonar.id){
       const dist=f.p.distanceTo(sonar.origin);
@@ -55542,7 +55997,7 @@ function v6UpdateChunkSchool(cs, dt){
         f.scat.copy(f.p).sub(sonar.origin).normalize().multiplyScalar(rand(9,15)); f.scatT=1.1;
       }
     }
-    const target=_vv.copy(cs.attractor).add(f.off);
+    const target=_vv.copy(cs.attractor).addScaledVector(f.off, cs.species==='clownfish'?0.4:1); // v9: loose cluster at the host
     const toT=target.sub(f.p);
     const distT=toT.length();
     let arriveC=clamp(distT/5,0.35,1.25);
@@ -55611,8 +56066,8 @@ function v6MakeRay(scale){
 const v6Whales=[];
 function v6MakeWhale(){
   const g=new THREE.Group();
-  const mat=new THREE.MeshStandardMaterial({ color:0x51748f, map:v8WhaleTex, vertexColors:true, roughness:0.85 }); // v8 mottled skin
-  const bellyMat=new THREE.MeshStandardMaterial({ color:0x9fb8c8, map:v8WhaleTex, roughness:0.9 }); // v8
+  const mat=new THREE.MeshStandardMaterial({ color:0x6d94b0, map:v8WhaleTex, vertexColors:true, roughness:0.85 }); // v8 mottled skin; v9: lightened so the mottling reads on the Gardens pass
+  const bellyMat=new THREE.MeshStandardMaterial({ color:0xb9d2e2, map:v8WhaleTex, roughness:0.9 }); // v8; v9 lightened
   const body=new THREE.Mesh(v8BellyColors(new THREE.SphereGeometry(2.2,16,12)), mat); // v8 lighter belly
   body.scale.set(0.95,0.85,3.1); g.add(body);
   const belly=new THREE.Mesh(new THREE.SphereGeometry(2.0,14,10), bellyMat);
@@ -55635,7 +56090,7 @@ function v6MakeWhale(){
 }
 {
   const wA=v6MakeWhale(); wA.userData.path={ cx:30, cy:-14, cz:-64, rx:78, rz:46, sp:0.021, ph:0.0 };
-  const wB=v6MakeWhale(); wB.userData.path={ cx:70, cy:-45, cz:30, rx:90, rz:34, sp:0.016, ph:2.2 };
+  const wB=v6MakeWhale(); wB.userData.path={ cx:62, cy:-31, cz:34, rx:46, rz:26, sp:0.014, ph:2.2 }; // v9: near pass within clear sight of the Coral Gardens
   const wC=v6MakeWhale(); wC.userData.path={ cx:-16, cy:-68, cz:74, rx:64, rz:44, sp:0.018, ph:4.4 };
   v6Whales.push(wA, wB, wC);
 }
@@ -55713,6 +56168,32 @@ const v6Hooks={
   floorY:(x,z)=>floorHeight(x,z),
 };
 
+/* ---------- v9 item 11: a destination in the Deep — broken wreck silhouette (sonar-lit, no mechanics) ---------- */
+const v9Wreck=new THREE.Group(); const v9WreckMats=[]; let v9WreckGlow=0;
+{
+  const hullMat9=new THREE.MeshStandardMaterial({ color:0x22303e, roughness:0.95, flatShading:true, emissive:0x2e7ea6, emissiveIntensity:0 });
+  const darkMat9=new THREE.MeshStandardMaterial({ color:0x18242f, roughness:1, flatShading:true, emissive:0x2e7ea6, emissiveIntensity:0 });
+  v9WreckMats.push(hullMat9, darkMat9);
+  const hullA=new THREE.Mesh(new THREE.CylinderGeometry(1.45,2.05,8,7,1), hullMat9);
+  hullA.rotation.z=Math.PI/2; hullA.scale.set(1,1,0.72); hullA.position.set(-4.6,1.15,0); v9Wreck.add(hullA);
+  const hullB=new THREE.Mesh(new THREE.CylinderGeometry(1.05,1.45,5.5,7,1), hullMat9);
+  hullB.rotation.set(0,0.3,Math.PI/2+0.14); hullB.scale.set(1,1,0.7); hullB.position.set(4.2,0.7,0.8); v9Wreck.add(hullB);
+  const keel=new THREE.Mesh(new THREE.BoxGeometry(11,0.5,0.7), darkMat9); keel.position.set(-0.4,0.25,0.2); v9Wreck.add(keel);
+  const deck=new THREE.Mesh(new THREE.BoxGeometry(4.6,0.22,2.2), darkMat9);
+  deck.position.set(-3.4,2.35,-0.3); deck.rotation.set(0.14,0.2,0.1); v9Wreck.add(deck);
+  const mast=new THREE.Mesh(new THREE.CylinderGeometry(0.15,0.24,4.6,6), darkMat9); // snapped, leaning
+  mast.position.set(-2.2,2.7,0); mast.rotation.z=0.82; v9Wreck.add(mast);
+  const boom=new THREE.Mesh(new THREE.CylinderGeometry(0.1,0.13,6.2,5), darkMat9); // fallen across the hull
+  boom.position.set(1.2,1.9,-0.6); boom.rotation.set(0.2,0.4,Math.PI/2.15); v9Wreck.add(boom);
+  [-6.2,-3.6,3.4].forEach(x=>{ const rib=new THREE.Mesh(new THREE.TorusGeometry(1.85,0.13,5,10,Math.PI), darkMat9);
+    rib.position.set(x,0.5,0); rib.rotation.y=Math.PI/2; rib.scale.set(1,1,0.72); v9Wreck.add(rib); });
+  const stern=new THREE.Mesh(new THREE.BoxGeometry(1.6,1.8,2.4), hullMat9);
+  stern.position.set(6.6,0.9,1.1); stern.rotation.set(0.1,0.35,0.22); v9Wreck.add(stern);
+  v9Wreck.position.set(34, groundY(34,-52)+0.15, -52);
+  v9Wreck.rotation.set(0.05,-0.5,0.10);
+  scene.add(v9Wreck);
+}
+
 /* ---------- main loop ---------- */
 const clock=new THREE.Clock();
 const camPos=new THREE.Vector3(4.5,2.6,17.5);
@@ -55751,7 +56232,9 @@ function animate(){
     wish.addScaledVector(vrAxes.headFwd, vrAxes.fb);
     wish.addScaledVector(vrAxes.headRight, vrAxes.strafe);
   }
+  const vertWish=wish.y; // v10-fix slope: preserve vertical thrust across normalization (see DONE.md)
   if(wish.lengthSq()>0) wish.normalize().multiplyScalar(spd);
+  if(vertWish!==0) wish.y=clamp(vertWish*spd, -spd, spd);
   playerState.vel.lerp(wish, 1-Math.pow(0.0015, dt)); // smooth accel
   player.position.addScaledVector(playerState.vel, dt);
   // world bounds: cylinder wall, ceiling, floor (never fall through)
@@ -55811,7 +56294,8 @@ function animate(){
     v7SurfaceMat.uniforms.uUnder.value=clamp(-camera.position.y/1.4,0,1)*clamp((32-depth)/10,0,1); }
   const surfB=clamp((3-depth)/3,0,1); // Zone 0: grade toward dusk surface palette
   if(surfB>0){ scene.background.lerp(DUSK_BG, surfB*0.85); scene.fog.color.copy(scene.background);
-    hemi.intensity=lerp(hemi.intensity, 1.05, surfB); }
+    hemi.intensity=lerp(hemi.intensity, 1.45, surfB); amb.intensity=lerp(0.5, 1.0, surfB); } // v10-fix harbor fill at surface only
+  else amb.intensity=0.5;
   if(player.userData.cone) player.userData.cone.material.opacity=0.03+0.13*clamp((depth-30)/70,0,1);
 
   /* --- HUD --- */
@@ -55869,7 +56353,9 @@ function animate(){
   schools.forEach(s=>{
     s.attT-=dt;
     if(s.attT<=0){ s.attT=rand(5,10);
-      s.attractor.set(s.center.x+rand(-14,14), s.center.y+rand(-4,4), s.center.z+rand(-14,14)); }
+      s.attractor.set(s.center.x+rand(-14,14), s.center.y+rand(-4,4), s.center.z+rand(-14,14));
+      if(s.name==='clownfish' && reefAnems.length){ const hp=reefAnems[0].g.position; // v9: host at the first Gardens anemone
+        s.attractor.set(hp.x+rand(-2.5,2.5), hp.y+1.1+rand(-0.6,0.8), hp.z+rand(-2.5,2.5)); } }
     s.fish.forEach((f,i)=>{
       // sonar wavefront scatter: radial, distance-true
       if(sonar.active && f.lastPing!==sonar.id){
@@ -55880,7 +56366,7 @@ function animate(){
           f.scat.copy(f.p).sub(sonar.origin).normalize().multiplyScalar(rand(9,15)); f.scatT=1.1;
         }
       }
-      const target=_v2.copy(s.attractor).add(f.off);
+      const target=_v2.copy(s.attractor).addScaledVector(f.off, s.name==='clownfish'?0.38:1); // v9: clownfish stay a loose cluster
       const toT=target.sub(f.p); // _v2 now holds to-target vector
       const distT=toT.length();
       // v6 arrive behaviour: decelerate into the target so fish stop
@@ -55938,6 +56424,7 @@ function animate(){
     const R=sonar.t*34;
     sonar.mesh.scale.setScalar(Math.max(R,0.01));
     sonar.mesh.material.opacity=Math.max(0, 0.34*(1-R/95));
+    if(Math.abs(sonar.origin.distanceTo(v9Wreck.position)-R)<5) v9WreckGlow=1; // v9: sonar wavefront lights the Deep wreck briefly
     if(R>95){ sonar.active=false; sonar.mesh.visible=false; }
   }
   plankGlow=Math.max(0, plankGlow-dt*0.5);
@@ -55965,6 +56452,7 @@ function animate(){
     if(bubPos[i*3+1]>-0.5){ bubPos[i*3+1]=floorHeight(bubPos[i*3],bubPos[i*3+2])+1; }
   }
   bubGeo.attributes.position.needsUpdate=true;
+  updateV9Fx(dt); // v9: bubble trail/vents, beam dust uniforms, bioluminescence band, wreck sonar glow decay
 
   /* --- Zone 0 harbor: waves, rides, beam, grass --- */
   updateHarbor(elapsed);
@@ -56008,6 +56496,10 @@ function animate(){
     if(p.userData.taken) return;
     p.position.y=p.userData.baseY+Math.sin(elapsed*1.2+p.userData.phase)*0.4;
     p.rotation.y+=dt*1.2;
+    { const pulse=0.5+0.5*Math.sin(elapsed*(Math.PI*2/4)+p.userData.phase); // v9: ~4s aura cycle, scale only (shared material)
+      if(p.userData.aura){ const as=2.75*(0.86+0.26*pulse); p.userData.aura.scale.set(as,as,1); } // v10 D1: slow ~4s pulse, 2.4-3.1
+      if(p.userData.pool){ p.userData.pool.position.y=(groundY(p.position.x,p.position.z)+0.18)-p.position.y;
+        const ps=0.9+0.18*pulse; p.userData.pool.scale.set(ps,1,ps); } }
     const d=player.position.distanceTo(p.position);
     if(d<2.3){
       p.userData.taken=true; p.visible=false; pearlsGot++;
@@ -56053,6 +56545,7 @@ window.__abyss={
   getStarted:()=>!!window.__abyssStarted,
   v6: v6Hooks,
   v61:{ groundY },
+  v10:{ clip:v10Clip, treeSegs:Object.values(v10TreeSegs).reduce((n,a)=>n+a.length,0), treeTips:Object.values(v10TreeTips).reduce((n,a)=>n+a.length,0) },
   vr: vrInfo,
   cameraRig,
 };
