@@ -54006,6 +54006,7 @@ const rays=[];
   }
   wreck.position.set(-30, floorHeight(-30,28)+0.2, 28);
   wreck.rotation.set(0.06, 0.7, 0.13);
+  v11MergeStatic(wreck); // v11: one mesh per wood material
   scene.add(wreck);
 }
 
@@ -54204,6 +54205,7 @@ let dockLight=null; const dockGlowMats=[];
     new THREE.MeshStandardMaterial({ color:0x8a7648, roughness:1 }));
   coil.rotation.x=Math.PI/2; coil.position.set(1.6,1.18,5.5); dock.add(coil);
   dock.position.set(0.5,0,38.5);
+  v11MergeStatic(dock); // v11: posts/beams/poles and lamps baked per material (light untouched)
   scene.add(dock);
 }
 
@@ -54233,6 +54235,7 @@ const harborBoat=new THREE.Group(); harborBoat.name='harborBoat';
   furled.rotation.x=Math.PI/2; furled.position.set(0,0.82,0.65); harborBoat.add(furled);
   harborBoat.userData={ x:10, z:50, heading:0.35 };
   harborBoat.position.set(10,0,50);
+  v11MergeStatic(harborBoat); // v11: mast+boom share deckMat -> one mesh (group still rides waves)
   scene.add(harborBoat);
 }
 
@@ -54240,13 +54243,13 @@ const harborBoat=new THREE.Group(); harborBoat.name='harborBoat';
 const harborBuoys=[];
 {
   const buoyCols=[0x37ffb0, 0xff7ad9, 0x37ffb0]; // cyan / pink glow family tips
+  const buoyBaseMat=new THREE.MeshStandardMaterial({ color:0xb03a2e, roughness:0.7 }); // v11: shared across buoys (tip mats stay per-buoy for flicker)
+  const buoyPostMat=new THREE.MeshStandardMaterial({ color:0x2b3440, roughness:0.8 }); // v11: shared across buoys
   [[10,12],[-6,15],[12,-4]].forEach((p,bi)=>{
     const b=new THREE.Group();
-    const base=new THREE.Mesh(new THREE.CylinderGeometry(0.34,0.5,0.7,9),
-      new THREE.MeshStandardMaterial({ color:0xb03a2e, roughness:0.7 }));
+    const base=new THREE.Mesh(new THREE.CylinderGeometry(0.34,0.5,0.7,9), buoyBaseMat);
     base.position.y=0; b.add(base);
-    const post=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,0.7,6),
-      new THREE.MeshStandardMaterial({ color:0x2b3440, roughness:0.8 }));
+    const post=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,0.7,6), buoyPostMat);
     post.position.y=0.65; b.add(post);
     const tipMat=new THREE.MeshStandardMaterial({ color:buoyCols[bi], emissive:buoyCols[bi], emissiveIntensity:1.4, roughness:0.4 });
     const tip=new THREE.Mesh(new THREE.SphereGeometry(0.15,9,7), tipMat);
@@ -54288,6 +54291,7 @@ let beamPivot=null, lampMesh=null;
   const roof=new THREE.Mesh(new THREE.ConeGeometry(1.35,1.5,10),
     new THREE.MeshStandardMaterial({ color:0x1d262f, roughness:0.9 }));
   roof.position.y=14.1; lh.add(roof);
+  v11MergeStatic(lh); // v11: base rocks baked to one mesh (lamp/sprite untouched)
   scene.add(lh);
   /* beam pivot sits exactly at the lamp's world position */
   beamPivot=new THREE.Group(); beamPivot.position.set(-1,13.7,62); beamPivot.name='harborBeamPivot';
@@ -54361,20 +54365,19 @@ function v10RoofTex(){
   const roofMat=new THREE.MeshStandardMaterial({ map:roofTex, bumpMap:roofTex, bumpScale:0.7, color:0xffffff, roughness:1 }); // v10-fix: white multiplier
   const winMat=new THREE.MeshStandardMaterial({ color:0xffc46b, emissive:0xffb85e, emissiveIntensity:1.5, roughness:0.4 });
   const trimMat=new THREE.MeshStandardMaterial({ color:0xd8cfbc, roughness:0.9 }); // v10 item1: window/door trim contrast
+  const stoneMat=new THREE.MeshStandardMaterial({ color:0x39424e, roughness:1 }); // v11: shared skirt/chimney material (was cloned per cottage)
+  const doorMat=new THREE.MeshStandardMaterial({ color:0x2e2013, roughness:1 }); // v11: shared door material
   dockGlowMats.push(winMat);
   let cottageIdx=0;
   function cottage(x,z,ry){
     const g=new THREE.Group(); g.userData.wallMat=(cottageIdx++===1)?plasterB:plaster;
     const base=new THREE.Mesh(new THREE.BoxGeometry(5,3.2,4.4), g.userData.wallMat||plaster); base.position.y=1.6; g.add(base);
-    const skirt=new THREE.Mesh(new THREE.BoxGeometry(5.3,0.5,4.7),
-      new THREE.MeshStandardMaterial({ color:0x39424e, roughness:1 })); skirt.position.y=0.25; g.add(skirt);
+    const skirt=new THREE.Mesh(new THREE.BoxGeometry(5.3,0.5,4.7), stoneMat); skirt.position.y=0.25; g.add(skirt);
     const roof=new THREE.Mesh(new THREE.ConeGeometry(4.1,2.2,4), roofMat);
     roof.position.y=4.3; roof.rotation.y=Math.PI/4; g.add(roof);
-    const chim=new THREE.Mesh(new THREE.BoxGeometry(0.7,1.4,0.7),
-      new THREE.MeshStandardMaterial({ color:0x39424e, roughness:1 }));
+    const chim=new THREE.Mesh(new THREE.BoxGeometry(0.7,1.4,0.7), stoneMat);
     chim.position.set(1.4,4.9,-0.8); g.add(chim);
-    const door=new THREE.Mesh(new THREE.BoxGeometry(0.95,1.9,0.08),
-      new THREE.MeshStandardMaterial({ color:0x2e2013, roughness:1 }));
+    const door=new THREE.Mesh(new THREE.BoxGeometry(0.95,1.9,0.08), doorMat);
     door.position.set(-1.2,1.15,-2.24); g.add(door);
     [[0.9,-2.24],[1.9,-2.24],[-2.54,0.4]].forEach((w,wi)=>{
       const frame=new THREE.Mesh(new THREE.BoxGeometry(1.02,1.12,0.06), trimMat);
@@ -54383,11 +54386,55 @@ function v10RoofTex(){
       const win=new THREE.Mesh(new THREE.BoxGeometry(0.85,0.95,0.08), winMat);
       if(wi<2) win.position.set(w[0],1.85,w[1]); else { win.position.set(w[0],1.85,w[1]); win.rotation.y=-Math.PI/2; }
       g.add(win); });
+    v11MergeStatic(g); // v11: skirt+chimney, frames, windows baked per material
     g.position.set(x, landHeightAt(x,z)-0.15, z); g.rotation.y=ry;
     g.name='harborCottage'; scene.add(g);
   }
   cottage(9,62,-0.15);
   cottage(-13,65,0.2);
+}
+
+/* v11 budget: bake a static group's direct-child meshes into one mesh per
+   material, in group-local space (animated groups still move as a whole;
+   singletons, lights, sprites and nested children stay untouched). */
+function v11MergeStatic(group){
+  if(!group) return;
+  group.updateMatrixWorld(true);
+  const inv=group.matrixWorld.clone().invert();
+  const byMat=new Map();
+  group.children.forEach(m=>{
+    if(!m.isMesh) return;
+    if(!byMat.has(m.material)) byMat.set(m.material, []);
+    byMat.get(m.material).push(m);
+  });
+  byMat.forEach((list, mat)=>{
+    if(list.length<2) return;
+    let vTot=0, iTot=0;
+    const parts=list.map(m=>{
+      const g=m.geometry.clone().applyMatrix4(inv.clone().multiply(m.matrixWorld));
+      const n=g.attributes.position.count;
+      vTot+=n; iTot+= g.index ? g.index.count : n;
+      return g;
+    });
+    const P=new Float32Array(vTot*3), N=new Float32Array(vTot*3), U=new Float32Array(vTot*2), I=new Uint32Array(iTot);
+    let vo=0, io=0;
+    parts.forEach(g=>{
+      P.set(g.attributes.position.array, vo*3);
+      N.set(g.attributes.normal.array, vo*3);
+      if(g.attributes.uv) U.set(g.attributes.uv.array, vo*2);
+      const ia=g.index ? g.index.array : null, cnt=ia ? ia.length : g.attributes.position.count;
+      for(let k=0;k<cnt;k++) I[io+k]=(ia ? ia[k] : k)+vo;
+      vo+=g.attributes.position.count; io+=cnt;
+    });
+    const out=new THREE.BufferGeometry();
+    out.setAttribute('position', new THREE.BufferAttribute(P,3));
+    out.setAttribute('normal', new THREE.BufferAttribute(N,3));
+    out.setAttribute('uv', new THREE.BufferAttribute(U,2));
+    out.setIndex(new THREE.BufferAttribute(I,1));
+    const merged=new THREE.Mesh(out, mat);
+    list.forEach(m=>group.remove(m));
+    group.add(merged);
+  });
 }
 
 
@@ -54845,9 +54892,9 @@ function makeEyeGeo(){ // dark glossy eyes + white highlights, vertex-coloured
   }
   const parts=[];
   [-1,1].forEach(s=>{
-    const e=colored(new THREE.SphereGeometry(0.047,10,8), 0x0b0e13);
+    const e=colored(new THREE.SphereGeometry(0.047,7,6), 0x0b0e13); // v11: leaner tessellation (9cm eye, smooth-shaded)
     e.translate(s*0.128, 0.055, -0.42); parts.push(e);
-    const h=colored(new THREE.SphereGeometry(0.017,8,6), 0xffffff);
+    const h=colored(new THREE.SphereGeometry(0.017,6,5), 0xffffff); // v11: leaner tessellation (3cm highlight)
     h.translate(s*0.150, 0.082, -0.448); parts.push(h);
   });
   return mergeIndexed(parts);
@@ -55030,7 +55077,7 @@ const pearls=[];
     [26,-84,-14],[-30,-96,16],[8,-106,-32],[-4,-112,26],
     [54,-19,28],[70,-19,40],[62,-19,22],[-58,-55,-46],[-70,-55,-58],[-64,-55,-40],
   ];
-  const pearlGeo=new THREE.SphereGeometry(0.55,24,18);
+  const pearlGeo=new THREE.SphereGeometry(0.55,16,12); // v11: leaner tessellation, smooth-shaded
   // v9 pearl: shaded nacre sphere (no emissive), glow moved out to a shared aura sprite + ground pool
   const pearlMat=new THREE.MeshPhysicalMaterial({ color:0xfff3e8, roughness:0.10, metalness:0.0,
     clearcoat:1.0, clearcoatRoughness:0.12, iridescence:0.25, iridescenceIOR:1.28,
